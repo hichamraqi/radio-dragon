@@ -1,0 +1,50 @@
+name: win-audio-check
+
+# يفحص على ويندوز حقيقية ما لا يمكن فحصه في لينكس:
+# جلسة صوت حقيقية عبر pycaw (ضبط وقراءة مرتجعة)، ومنطق التحكم، والزر والمنزلق.
+
+on:
+  push:
+    paths:
+      - "win_check.py"
+      - "app/volume.py"
+      - "app/radio_dragon.py"
+      - "app/radio_engine.py"
+      - ".github/workflows/win-audio-check.yml"
+  pull_request:
+    paths:
+      - "win_check.py"
+      - "app/volume.py"
+      - "app/radio_dragon.py"
+      - "app/radio_engine.py"
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install PyQt5==5.15.11 miniaudio==1.61 pycaw psutil comtypes
+          python -m pip list
+
+      - name: List audio endpoints (informational)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Get-PnpDevice -Class AudioEndpoint | Format-Table -AutoSize Status, FriendlyName
+          Get-Service Audiosrv | Format-Table -AutoSize Status, Name
+
+      - name: Run the Windows checks
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONIOENCODING: utf-8
+        run: python win_check.py
