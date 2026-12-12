@@ -36,6 +36,7 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSlider,
     QVBoxLayout,
     QWidget,
 )
@@ -43,6 +44,7 @@ from PyQt5.QtWidgets import (
 import appinfo
 import countries_ar
 import radio_engine
+import volume as volume_mod
 import updater
 
 APP_NAME = appinfo.APP_NAME
@@ -358,6 +360,7 @@ class Bridge(QObject):
     countries = pyqtSignal(object, str)
     devices = pyqtSignal(object, str)
     played = pyqtSignal(object)
+    audio_started = pyqtSignal()
     announce = pyqtSignal(str)
     logline = pyqtSignal(str)
     restart_requested = pyqtSignal()
@@ -521,6 +524,9 @@ class RadioWindow(QMainWindow):
         self.loading = False
         self.recording_started = None
         self._last_status_push = 0.0
+        self.volume = volume_mod.VolumeControl(log=lambda m: self._engine_log(m))
+        self.volume.level = int(self.cfg.get("volume", 100) or 100)
+        self._volume_warned = False
         self.history = dict(self.cfg.get("history") or {})
         self.station_played = []
         self.announce_titles = bool(self.cfg.get("announce_titles", True))
@@ -544,21 +550,37 @@ class RadioWindow(QMainWindow):
 
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
-        self.btn_play = QPushButton("تشغيل", central)
-        self.btn_play.setAccessibleName("تشغيل المحطة المحددة")
-        self.btn_play.setAccessibleDescription(
+        self.btn_toggle = QPushButton("تشغيل", central)
+        self.btn_toggle.setAccessibleName("تشغيل المحطة المحددة")
+        self.btn_toggle.setAccessibleDescription(
             "يشغّل المحطة المحددة في القائمة. نفس عمل مفتاح الإدخال.")
-        self.btn_play.setMinimumHeight(34)
-        self.btn_play.clicked.connect(self.play_selected)
-        self.btn_stop = QPushButton("إيقاف", central)
-        self.btn_stop.setAccessibleName("إيقاف الإذاعة")
-        self.btn_stop.setAccessibleDescription("يوقف التشغيل. نفس عمل حرف S.")
-        self.btn_stop.setMinimumHeight(34)
-        self.btn_stop.clicked.connect(self.stop_playback)
-        buttons.addWidget(self.btn_play)
-        buttons.addWidget(self.btn_stop)
+        self.btn_toggle.setMinimumHeight(34)
+        self.btn_toggle.setMinimumWidth(96)
+        self.btn_toggle.clicked.connect(self.toggle_playback)
+        buttons.addWidget(self.btn_toggle)
+
+        self.volume_label = QLabel("الصوت: 100%", central)
+        self.volume_label.setAccessibleName("الصوت 100 بالمئة")
+        buttons.addWidget(self.volume_label)
+
+        self.volume_slider = QSlider(Qt.Horizontal, central)
+        self.volume_slider.setRange(0, 100)
+        self.volume_slider.setSingleStep(5)
+        self.volume_slider.setPageStep(10)
+        self.volume_slider.setTickInterval(25)
+        self.volume_slider.setTickPosition(QSlider.TicksBelow)
+        self.volume_slider.setMinimumWidth(170)
+        self.volume_slider.setAccessibleName("مستوى الصوت")
+        self.volume_slider.setAccessibleDescription(
+            "ارفع الصوت أو اخفضه بالأسهم، وHome وEnd للأقصى والأدنى.")
+        self.volume_slider.valueChanged.connect(self._on_volume_changed)
+        buttons.addWidget(self.volume_slider)
         buttons.addStretch(1)
         layout.addLayout(buttons)
+        self.volume_slider.blockSignals(True)
+        self.volume_slider.setValue(int(self.volume.level))
+        self.volume_slider.blockSignals(False)
+        self._refresh_volume_label(int(self.volume.level))
 
         self.status = ReadOnlyTextView(central)
         self.status.setAccessibleName("الحالة")
@@ -569,9 +591,9 @@ class RadioWindow(QMainWindow):
         layout.addWidget(self.status)
 
         self.setCentralWidget(central)
-        self.setTabOrder(self.list, self.btn_play)
-        self.setTabOrder(self.btn_play, self.btn_stop)
-        self.setTabOrder(self.btn_stop, self.status)
+        self.setTabOrder(self.list, self.btn_toggle)
+        self.setTabOrder(self.btn_toggle, self.volume_slider)
+        self.setTabOrder(self.volume_slider, self.status)
         self.setTabOrder(self.status, self.list)
 
         self.engine = radio_engine.RadioEngine(
@@ -579,6 +601,7 @@ class RadioWindow(QMainWindow):
             on_status=lambda text: self.bridge.status.emit(text),
             on_now_playing=lambda text: self.bridge.now_playing.emit(text),
             on_stats=lambda kbps, buf: self.bridge.stats.emit(kbps, buf),
+            on_audio_started=lambda: self.bridge.audio_started.emit(),
         )
         self.engine.prebuffer = int(self.cfg.get("prebuffer") or 8)
         self.engine.device_name = self.cfg.get("device") or ""
@@ -590,6 +613,11 @@ class RadioWindow(QMainWindow):
         self.bridge.countries.connect(self._show_country_dialog)
         self.bridge.devices.connect(self._show_device_dialog)
         self.bridge.played.connect(self._on_station_played)
+        self.bridge.audio_started.connect(self._on_audio_started)
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.timeout.connect(lambda: save_config(self.cfg))
+        self._update_toggle()
         self.bridge.announce.connect(self.speaker.speak)
         self.bridge.logline.connect(self._append_log)
         self.bridge.restart_requested.connect(self._restart_now)
@@ -651,6 +679,8 @@ class RadioWindow(QMainWindow):
         self.act_buffer = self._action("مدة المخزن المؤقت قبل التشغيل…", self.choose_prebuffer, "Ctrl+T")
         self.act_info = self._action("معلومات المحطة…", self.show_info, "Ctrl+I")
         self.act_folder = self._action("فتح مجلد التسجيلات", self.open_recordings, "Ctrl+J")
+        self.act_vol_up = self._action("رفع الصوت", lambda: self._nudge_volume(5), "Ctrl+Up")
+        self.act_vol_down = self._action("خفض الصوت", lambda: self._nudge_volume(-5), "Ctrl+Down")
         self.act_reconnect = self._action("إعادة الاتصال بالمحطة", self.reconnect, "F5")
         self.act_log = self._action("عرض السجل", self.show_log, "Ctrl+L")
         self.act_update = self._action("البحث عن تحديث البرنامج", self.check_updates, "Ctrl+U")
@@ -662,7 +692,8 @@ class RadioWindow(QMainWindow):
             [self.act_play, self.act_stop, self.act_record, self.act_now,
              self.act_history, self.act_announce],
             [self.act_country, self.act_reload, self.act_filter, self.act_fav_show, self.act_fav_toggle],
-            [self.act_device, self.act_buffer, self.act_info, self.act_folder],
+            [self.act_device, self.act_buffer, self.act_vol_up, self.act_vol_down,
+             self.act_info, self.act_folder],
             [self.act_reconnect, self.act_log, self.act_update, self.act_help, self.act_quit],
         ]
         flat = []
@@ -768,6 +799,51 @@ class RadioWindow(QMainWindow):
         self.engine.stop()
         self.setWindowTitle(APP_NAME)
         self.bridge.announce.emit("تم الإيقاف")
+        self._update_toggle()
+
+    def toggle_playback(self):
+        if self.engine.playing():
+            self.stop_playback()
+        else:
+            self.play_selected()
+
+    def _update_toggle(self):
+        playing = self.engine.playing()
+        if getattr(self, "_toggle_state", None) == playing:
+            return
+        self._toggle_state = playing
+        self.btn_toggle.setText("إيقاف" if playing else "تشغيل")
+        if playing:
+            self.btn_toggle.setAccessibleName("إيقاف الإذاعة")
+            self.btn_toggle.setAccessibleDescription("يوقف التشغيل. نفس عمل حرف S.")
+        else:
+            self.btn_toggle.setAccessibleName("تشغيل المحطة المحددة")
+            self.btn_toggle.setAccessibleDescription(
+                "يشغّل المحطة المحددة في القائمة. نفس عمل مفتاح الإدخال.")
+
+    def _refresh_volume_label(self, value):
+        self.volume_label.setText("الصوت: %d%%" % value)
+        self.volume_label.setAccessibleName("الصوت %d بالمئة" % value)
+
+    def _on_volume_changed(self, value):
+        self._refresh_volume_label(value)
+        self.cfg["volume"] = int(value)
+        if self.volume.set(value):
+            self._save_timer.start(800)
+        elif not self._volume_warned:
+            self._volume_warned = True
+            self.bridge.announce.emit("تحكم الصوت غير متاح الآن، وسأحاول عند التشغيل")
+            self._engine_log("تحكم الصوت غير متاح: %s" % (self.volume.reason or "غير معروف"))
+
+    def _nudge_volume(self, delta):
+        value = max(0, min(100, self.volume_slider.value() + delta))
+        self.volume_slider.setValue(value)
+        self.bridge.announce.emit("الصوت %d بالمئة" % value)
+
+    def _on_audio_started(self):
+        if self.volume.refresh():
+            self.volume.apply()
+            self._volume_warned = False
 
     def reconnect(self):
         station = self.engine.station or self.current_station()
@@ -1186,6 +1262,7 @@ class RadioWindow(QMainWindow):
         else:
             lines.append(self.last_status or "متوقف")
         self._write_status("\n".join(line for line in lines if line))
+        self._update_toggle()
 
     def closeEvent(self, event):
         try:
