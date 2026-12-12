@@ -1662,10 +1662,10 @@ def buffer_tests():
     import radio_engine as engine_mod
 
     # 1) السياسة: تكبر عند النفاد، وتصغر عند الاستقرار، وبين حدّين
-    policy = engine_mod.BufferPolicy(5.0)
-    (ok if policy.target == 5.0 else fail)("الهدف يبدأ من قيمة الإعداد", "%.1f" % policy.target)
+    policy = engine_mod.BufferPolicy(12.0)
+    (ok if policy.target == 12.0 else fail)("الهدف يبدأ من قيمة الإعداد", "%.1f" % policy.target)
     policy.on_underrun()
-    (ok if policy.target > 5.0 else fail)("نفاد واحد يكبّر الهدف", "%.1f" % policy.target)
+    (ok if policy.target > 12.0 else fail)("نفاد واحد يكبّر الهدف", "%.1f" % policy.target)
     for _ in range(20):
         policy.on_underrun()
     (ok if policy.target <= engine_mod.BufferPolicy.MAX else fail)(
@@ -1708,28 +1708,55 @@ def buffer_tests():
         engine._bytes_per_second = lambda: 1000
         return engine
 
-    engine = make_engine()
-    engine.policy.target = 6.0
-    engine._ring = GrowingRing(2000)  # ثانيتان لكل ثانية: يحتاج 3 ثوان
-    t0 = time.time()
-    started = engine._wait_prebuffer()
-    waited = time.time() - t0
-    (ok if started and 2.0 <= waited <= 5.0 else fail)(
-        "لا يبدأ قبل امتلاء الهدف", "%.2f ث" % waited)
-
-    old_min, old_deadline = engine_mod.FIRST_SOUND_MINIMUM, engine_mod.FIRST_SOUND_DEADLINE
-    engine_mod.FIRST_SOUND_MINIMUM, engine_mod.FIRST_SOUND_DEADLINE = 0.2, 0.5
+    old_pre, old_give = engine_mod.PREBUFFER_SECONDS, engine_mod.PREBUFFER_GIVE_UP
+    old_min, old_max = engine_mod.PREBUFFER_MIN, engine_mod.PREBUFFER_MAX
+    engine_mod.PREBUFFER_SECONDS, engine_mod.PREBUFFER_GIVE_UP = 2.0, 60.0
+    engine_mod.PREBUFFER_MIN, engine_mod.PREBUFFER_MAX = 0.5, 60.0
     try:
         engine = make_engine()
-        engine.policy.target = 30.0
-        engine._ring = GrowingRing(400)  # رابط بطيء: لا يصل الهدف
+        engine.prebuffer = 2
+        engine._ring = GrowingRing(1000)  # ثانية واحدة لكل ثانية
         t0 = time.time()
         started = engine._wait_prebuffer()
         waited = time.time() - t0
-        (ok if started and waited < 2.0 else fail)(
-            "رابط بطيء: يبدأ عند مهلة أول صوت", "%.2f ث" % waited)
+        (ok if started and 1.6 <= waited <= 3.5 else fail)(
+            "لا يبدأ قبل امتلاء الهدف كاملاً", "%.2f ث لهدف ثانيتين" % waited)
+
+        # رابط بطيء: لا بدء مبكر أبداً، بل انتظار حتى الهدف أو خطأ صريح
+        engine = make_engine()
+        engine.prebuffer = 2
+        engine._ring = GrowingRing(100)  # عشر ثوانٍ لثانية واحدة
+        engine_mod.PREBUFFER_GIVE_UP = 1.0
+        t0 = time.time()
+        try:
+            engine._wait_prebuffer()
+            raised = False
+        except IOError:
+            raised = True
+        waited = time.time() - t0
+        (ok if raised and waited < 3.0 else fail)(
+            "رابط بطيء: خطأ صريح بعد المهلة لا بدء بمخزن ناقص", "%.2f ث" % waited)
     finally:
-        engine_mod.FIRST_SOUND_MINIMUM, engine_mod.FIRST_SOUND_DEADLINE = old_min, old_deadline
+        engine_mod.PREBUFFER_SECONDS, engine_mod.PREBUFFER_GIVE_UP = old_pre, old_give
+        engine_mod.PREBUFFER_MIN, engine_mod.PREBUFFER_MAX = old_min, old_max
+
+    # إعداد المستخدم: القيمة تُحترم، والحدود 5..60
+    engine = make_engine()
+    engine.prebuffer = 45
+    engine._ring = GrowingRing(0)
+    engine_mod.PREBUFFER_GIVE_UP = 0.3
+    t0 = time.time()
+    try:
+        engine._wait_prebuffer()
+        raised = False
+    except IOError:
+        raised = True
+    waited = time.time() - t0
+    (ok if raised and waited < 2.0 else fail)(
+        "إعداد المستخدم يُقرأ في التخزين", "%.2f ث" % waited)
+    engine_mod.PREBUFFER_GIVE_UP = old_give if 'old_give' in dir() else 180.0
+    (ok if engine_mod.PREBUFFER_MIN == 5.0 and engine_mod.PREBUFFER_MAX == 60.0 else fail)(
+        "حدود الإعداد 5 و60", "%s..%s" % (engine_mod.PREBUFFER_MIN, engine_mod.PREBUFFER_MAX))
 
     # 3) حساب المخزن: مشفّر + مفكوك
     engine = make_engine()
