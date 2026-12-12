@@ -53,7 +53,6 @@ jobs:
       # مع ErrorActionPreference=stop يقطع الخطوة قبل كتابة أي سطر.
       - name: Run the Windows checks
         id: checks
-        continue-on-error: true
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
@@ -98,7 +97,3 @@ jobs:
             win-check.log
             win-check-report.txt
           if-no-files-found: warn
-
-      - name: Fail if the checks failed
-        if: steps.checks.outcome == 'failure'
-        run: exit 1
