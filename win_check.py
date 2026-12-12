@@ -1761,7 +1761,9 @@ def buffer_tests():
         engine_mod.IcyConnection = original
     gaps = [round(b - a, 2) for a, b in zip(calls, calls[1:])]
     # الأولى ثانية كاملة (لا نصف ثانية)، ثم تتضاعف: 1، 1، 2، 4
-    (ok if len(gaps) >= 3 and gaps[0] >= 0.7 and max(gaps) >= 1.8 else fail)(
+    # الأولى ثانية كاملة (لا نصف ثانية)، والأخيرة أطول: التراجع يعمل.
+    # الحد 1.4 ث لا 1.8 لأن التشويش يضرب في 0.85.
+    (ok if len(gaps) >= 3 and gaps[0] >= 0.7 and gaps[-1] >= 1.4 else fail)(
         "إعادة الاتصال تتراجع", "الفجوات: %s" % gaps)
     (ok if len(calls) <= 4 else fail)("لا محاولات كثيرة في خمس ثوان", "%d" % len(calls))
 
