@@ -27,11 +27,72 @@ SAMPLE_WIDTH = 2
 FRAME_BYTES = CHANNELS * SAMPLE_WIDTH
 MONITOR_INTERVAL = 0.25
 REBUILD_COOLDOWN = 3.0
-PCM_BUFFER_SECONDS = 12.0
+# المخزن: سعة كبيرة للبايتات المشفّرة، وهدف متغيّر يقرّره BufferPolicy.
+RING_SECONDS = 120.0
+PCM_BUFFER_SECONDS = 30.0
+# أول صوت: لا نصمت أكثر من هذا إن وصل شيء، ولو لم يمتلئ الهدف.
+FIRST_SOUND_DEADLINE = 15.0
+FIRST_SOUND_MINIMUM = 1.5
 
 
 class StreamClosed(Exception):
     pass
+
+
+class BufferPolicy:
+    """هدف المخزن بالثواني، يتعلّم من الشبكة بدل رقم ثابت.
+
+    كل نفاد للمخزن يعني أن الهدف أصغر من تقلّب الرابط، فيكبر.
+    وكل فترة سليمة طويلة تعني أن الرابط يتحمّل، فيصغر الهدف حتى يبقى
+    الانتقال بين المحطات سريعاً.
+    """
+
+    MIN = 4.0
+    MAX = 30.0
+    STEP_UP = 1.6
+    STEP_DOWN = 0.85
+    HEALTHY_SECONDS = 25.0
+
+    def __init__(self, start=5.0):
+        try:
+            start = float(start)
+        except (TypeError, ValueError):
+            start = 5.0
+        self.target = min(self.MAX, max(self.MIN, start))
+        self.start_target = self.target
+        self.underruns = 0
+        self.grows = 0
+        self.shrinks = 0
+        self.healthy_since = time.time()
+        self.last_underrun = 0.0
+
+    def on_underrun(self, now=None):
+        now = time.time() if now is None else now
+        self.underruns += 1
+        self.last_underrun = now
+        self.healthy_since = now
+        before = self.target
+        self.target = min(self.MAX, max(self.MIN, self.target * self.STEP_UP + 1.0))
+        if self.target > before:
+            self.grows += 1
+            return True
+        return False
+
+    def on_healthy(self, now=None):
+        now = time.time() if now is None else now
+        if now - self.healthy_since < self.HEALTHY_SECONDS:
+            return False
+        before = self.target
+        self.target = max(self.MIN, self.target * self.STEP_DOWN)
+        self.healthy_since = now
+        if self.target < before:
+            self.shrinks += 1
+            return True
+        return False
+
+    def describe(self):
+        return "الهدف %.0f ث (نفاد %d، توسيع %d، تضييق %d)" % (
+            self.target, self.underruns, self.grows, self.shrinks)
 
 
 class RingBuffer:
@@ -273,19 +334,27 @@ class StreamReader(threading.Thread):
         self.attempts = 0
         self.reconnects = 0
         self.stream_meta = {}
-        self._stop = threading.Event()
+        self._halt = threading.Event()
+        self._retry_now = threading.Event()
         self._need_align = False
+        self.connected_at = 0.0
 
     def stop(self):
-        self._stop.set()
+        self._halt.set()
+        self._retry_now.set()
+
+    def retry_now(self):
+        """لا تنتظر التراجع: المستخدم ينتظر صوتاً الآن."""
+        self._retry_now.set()
 
     def run(self):
-        backoff = 0.5
-        while not self._stop.is_set():
+        backoff = 1.0
+        while not self._halt.is_set():
             conn = None
             try:
                 conn = IcyConnection(self.url, meta_cb=self.on_meta).open()
                 self.connected = True
+                self.connected_at = time.time()
                 self.stream_meta = {
                     "content_type": conn.content_type,
                     "icy_name": conn.icy_name,
@@ -298,8 +367,8 @@ class StreamReader(threading.Thread):
                 else:
                     self.on_state("متصل")
                 self.attempts = 0
-                backoff = 0.5
-                while not self._stop.is_set():
+                self._retry_now.clear()
+                while not self._halt.is_set():
                     data = conn.read_audio(4096)
                     if not data:
                         raise IOError("لا بيانات من الخادم")
@@ -316,15 +385,25 @@ class StreamReader(threading.Thread):
             except Exception as exc:
                 self.connected = False
                 self._need_align = True
-                if self._stop.is_set() or self.ring.closed:
+                if self._halt.is_set() or self.ring.closed:
                     break
                 self.attempts += 1
+                lasted = time.time() - (self.connected_at or time.time())
                 if self.attempts == 1:
                     self.on_state("انقطع الاتصال، إعادة المحاولة")
                 if conn is not None:
                     conn.close()
-                self._stop.wait(backoff)
-                backoff = min(backoff * 2, 5.0)
+                # اتصال عاش طويلاً يعني أن المشكلة عارضة: ابدأ التراجع من جديد.
+                # اتصال يموت فوراً يعني خادماً مزدحماً: ضاعف المهلة.
+                if lasted > 20.0:
+                    backoff = 1.0
+                wait = min(backoff, 20.0)
+                wait = wait * (0.85 + 0.3 * ((time.time() * 1000) % 100) / 100.0)
+                self.on_state("انقطع الاتصال، محاولة بعد %.0f ث" % wait)
+                self._retry_now.wait(wait)
+                self._retry_now.clear()
+                if self.attempts > 1:
+                    backoff = min(backoff * 2.0, 20.0)
             else:
                 if conn is not None:
                     conn.close()
@@ -410,7 +489,10 @@ class RadioEngine:
         self.opened_device = ("", "")
         self.resolve_note = ""
         self.prebuffer = 5
-        self.max_buffer = 12
+        self.max_buffer = RING_SECONDS
+        # هدف المخزن يتعلّم من الشبكة، ويبقى معه بين المحطات.
+        self.policy = BufferPolicy(self.prebuffer)
+        self._fill = 0.0
         self.station = None
         self.reconnects = 0
         self.rebuilds = 0
@@ -522,7 +604,7 @@ class RadioEngine:
 
     def _open_source(self):
         bps = self._bytes_per_second()
-        self._ring = RingBuffer(int(bps * self.max_buffer))
+        self._ring = RingBuffer(int(bps * RING_SECONDS))
         self._reader = StreamReader(
             self.station["url_resolved"],
             self._ring,
@@ -546,19 +628,46 @@ class RadioEngine:
         else:
             self.on_status("المحطة: %s" % text)
 
+    def _fill_seconds(self):
+        """كم ثانية صوت أمامنا الآن: بايتات مشفّرة + صوت مفكوك في المخزن."""
+        seconds = 0.0
+        if self._fifo is not None:
+            seconds += self._fifo.level() / float(SAMPLE_RATE * FRAME_BYTES)
+        if self._ring is not None:
+            seconds += self._ring.size() / float(max(1, self._bytes_per_second()))
+        return seconds
+
     def _wait_prebuffer(self):
+        """لا نبدأ حتى يمتلئ الهدف، ولا نصمت أكثر من مهلة أول صوت.
+
+        الرقم الثابت (خمس ثوان) كان يعني إما انتظاراً طويلاً على رابط بطيء،
+        أو بدءاً بمخزن فارغ ينفد بعد ثانية. الهدف الآن يتغيّر مع الشبكة،
+        والتقدّم يُعرض بالثواني لا بنسبة لا معنى لها.
+        """
         bps = self._bytes_per_second()
-        target = max(bps * max(3, self.prebuffer), 8192)
-        deadline = time.time() + 30
-        while not self._stop_evt.is_set() and time.time() < deadline:
-            have = self._ring.size() if self._ring else 0
+        target = max(self.policy.target, self.policy.MIN)
+        started = time.time()
+        last_status = 0.0
+        while not self._stop_evt.is_set():
+            have = (self._ring.size() if self._ring else 0) / float(bps)
             if have >= target:
+                self.log("اكتمل التخزين: %.1f ثانية قبل التشغيل (الهدف %.0f)" % (have, target))
                 return True
-            self.on_status("جاري التخزين المؤقت %d%%" % min(99, int(have * 100 / target)))
-            time.sleep(0.2)
-        if self._stop_evt.is_set():
-            return False
-        raise IOError("لم يصل صوت من المحطة، جرّب محطة أخرى")
+            waited = time.time() - started
+            if have >= FIRST_SOUND_MINIMUM and waited >= FIRST_SOUND_DEADLINE:
+                self.log("بدأت قبل امتلاء المخزن: %.1f من %.0f ثانية بعد %.0f ثانية انتظار"
+                         % (have, target, waited))
+                self.on_status(
+                    "بدأت والمخزن %.0f من %.0f ثانية، سيكبر وحده" % (have, target))
+                return True
+            if waited > 90.0:
+                raise IOError("لم يصل صوت كافٍ من المحطة خلال 90 ثانية، جرّب محطة أخرى")
+            now = time.time()
+            if now - last_status >= 0.5:
+                last_status = now
+                self.on_status("جاري التخزين: %.1f من %.0f ثانية" % (have, target))
+            time.sleep(0.15)
+        return False
 
     def _open_output(self):
         fifo = PcmFifo(int(SAMPLE_RATE * FRAME_BYTES * PCM_BUFFER_SECONDS))
@@ -646,6 +755,8 @@ class RadioEngine:
         quiet_since = None
         underrun_logged = False
         last_rebuild = 0.0
+        dry_since = None
+        last_dry_nudge = 0.0
         while not self._stop_evt.is_set():
             time.sleep(MONITOR_INTERVAL)
             if self._stop_evt.is_set():
@@ -661,25 +772,47 @@ class RadioEngine:
                 self._rebuild_decoder()
                 quiet_since = None
                 continue
-            empty = (self._fifo is not None and self._fifo.level() < FRAME_BYTES * 512
-                     and (self._ring is None or self._ring.size() == 0))
-            if empty:
+            fill = self._fill_seconds()
+            self._fill = fill
+            connected = bool(self._reader is not None and getattr(self._reader, "connected", False))
+            if fill < 1.0 and not connected:
+                # لا بيانات ولا اتصال: لا فائدة من انتظار التراجع الطويل.
+                dry_since = dry_since or time.time()
+                if time.time() - dry_since > 8.0 and self._reader is not None:
+                    if time.time() - last_dry_nudge > 5.0:
+                        last_dry_nudge = time.time()
+                        self._reader.retry_now()
+                        self.on_status("لا صوت من المحطة، أحاول الآن من جديد")
+                        self.log("جفاف المخزن بلا اتصال منذ %.0f ثانية، طلبت محاولة فورية"
+                                 % (time.time() - dry_since))
+                    dry_since = None
+            else:
+                dry_since = None
+
+            if fill < 1.0:
                 quiet_since = quiet_since or time.time()
                 if not underrun_logged:
                     underrun_logged = True
+                    grew = self.policy.on_underrun()
                     self.log(
-                        "انقطاع صوتي: نفد المخزن (fifo=%d بايت، ring=%d بايت)"
+                        "نفد المخزن (fifo=%d بايت، ring=%d بايت)، الهدف صار %.0f ثانية%s"
                         % (self._fifo.level() if self._fifo else -1,
-                           self._ring.size() if self._ring else -1)
+                           self._ring.size() if self._ring else -1,
+                           self.policy.target,
+                           " (كبّرته)" if grew else "")
                     )
+                    if grew:
+                        self.on_status("المخزن نفد، كبّرته إلى %.0f ثانية" % self.policy.target)
                 if time.time() - quiet_since > 20:
                     self.on_status("المحطة لا ترسل صوتاً منذ 20 ثانية")
                     quiet_since = None
             else:
                 if underrun_logged:
                     underrun_logged = False
-                    self.log("عاد الصوت بعد انقطاع المخزن")
+                    self.log("عاد الصوت بعد نفاد المخزن (المخزن %.1f ثانية)" % fill)
                 quiet_since = None
+                if fill >= self.policy.target and self.policy.on_healthy():
+                    self.log("الرابط مستقر، صغّرت الهدف إلى %.0f ثانية" % self.policy.target)
 
     def _rebuild_decoder(self):
         self.rebuilds += 1
@@ -800,12 +933,13 @@ class RadioEngine:
         self._rate_reports += 1
         if self._rate_reports <= 2:
             return  # اترك الرقم يستقر قبل عرضه
-        buffer_seconds = 0
-        if self._fifo is not None:
-            buffer_seconds += self._fifo.level() // (SAMPLE_RATE * FRAME_BYTES)
-        if self._ring is not None:
-            buffer_seconds += self._ring.size() // max(1, self._bytes_per_second())
-        self.on_stats(int(round(self._rate)), buffer_seconds)
+        fill = self._fill_seconds()
+        state = ""
+        if fill < 1.0:
+            state = "نفاد"
+        elif fill < self.policy.target * 0.5:
+            state = "قليل"
+        self.on_stats(int(round(self._rate)), int(fill), int(round(self.policy.target)), state)
 
     def _meta(self, title):
         if title == self._now_playing:
