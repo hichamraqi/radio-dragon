@@ -30,9 +30,14 @@ REBUILD_COOLDOWN = 3.0
 # المخزن: سعة كبيرة للبايتات المشفّرة، وهدف متغيّر يقرّره BufferPolicy.
 RING_SECONDS = 120.0
 PCM_BUFFER_SECONDS = 30.0
-# أول صوت: لا نصمت أكثر من هذا إن وصل شيء، ولو لم يمتلئ الهدف.
-FIRST_SOUND_DEADLINE = 15.0
-FIRST_SOUND_MINIMUM = 1.5
+# أول صوت: ثلاثون ثانية في المخزن قبل أن يُسمع شيء، في كل مرة.
+# القرار للمستخدم: يفضّل الانتظار على التقطيع، فلا سقف ولا بدء مبكر.
+# القيمة قابلة للتغيير من البرنامج نفسه (Ctrl+T)، والحدّان 5 و60.
+PREBUFFER_SECONDS = 30.0
+PREBUFFER_MIN = 5.0
+PREBUFFER_MAX = 60.0
+# إن لم يصل شيء إطلاقاً بعد هذا، فالمحطة لا ترسل: خطأ صريح بدل انتظار أبدي.
+PREBUFFER_GIVE_UP = 180.0
 
 
 class StreamClosed(Exception):
@@ -47,7 +52,8 @@ class BufferPolicy:
     الانتقال بين المحطات سريعاً.
     """
 
-    MIN = 4.0
+    # الأرضية عالية عمداً: هدف صغير جداً يعود بالنفاد، وهو ما جاء المستخدم يشتكي منه.
+    MIN = 10.0
     MAX = 30.0
     STEP_UP = 1.6
     STEP_DOWN = 0.85
@@ -488,7 +494,7 @@ class RadioEngine:
         self.device_name = ""
         self.opened_device = ("", "")
         self.resolve_note = ""
-        self.prebuffer = 5
+        self.prebuffer = int(PREBUFFER_SECONDS)
         self.max_buffer = RING_SECONDS
         # هدف المخزن يتعلّم من الشبكة، ويبقى معه بين المحطات.
         self.policy = BufferPolicy(self.prebuffer)
@@ -638,34 +644,35 @@ class RadioEngine:
         return seconds
 
     def _wait_prebuffer(self):
-        """لا نبدأ حتى يمتلئ الهدف، ولا نصمت أكثر من مهلة أول صوت.
+        """لا يبدأ الصوت قبل ثلاثين ثانية في المخزن، في كل مرة.
 
-        الرقم الثابت (خمس ثوان) كان يعني إما انتظاراً طويلاً على رابط بطيء،
-        أو بدءاً بمخزن فارغ ينفد بعد ثانية. الهدف الآن يتغيّر مع الشبكة،
-        والتقدّم يُعرض بالثواني لا بنسبة لا معنى لها.
+        كان الهدف خمس ثوان (ثم هدفاً متغيّراً مع سقف خمس عشرة ثانية لأول صوت)،
+        فإما انتظار قصير ينتهي بتقطيع، أو بدء مبكر بمخزن ينفد. القرار الآن
+        ثابت: ثلاثون ثانية قبل أول صوت، ولا بدء مبكر.
         """
         bps = self._bytes_per_second()
-        target = max(self.policy.target, self.policy.MIN)
+        try:
+            target = float(self.prebuffer)
+        except (TypeError, ValueError):
+            target = PREBUFFER_SECONDS
+        target = max(PREBUFFER_MIN, min(PREBUFFER_MAX, target))
         started = time.time()
         last_status = 0.0
         while not self._stop_evt.is_set():
             have = (self._ring.size() if self._ring else 0) / float(bps)
             if have >= target:
-                self.log("اكتمل التخزين: %.1f ثانية قبل التشغيل (الهدف %.0f)" % (have, target))
+                self.log("اكتمل التخزين: %.1f ثانية قبل التشغيل (المطلوب %.0f)"
+                         % (have, target))
                 return True
             waited = time.time() - started
-            if have >= FIRST_SOUND_MINIMUM and waited >= FIRST_SOUND_DEADLINE:
-                self.log("بدأت قبل امتلاء المخزن: %.1f من %.0f ثانية بعد %.0f ثانية انتظار"
-                         % (have, target, waited))
-                self.on_status(
-                    "بدأت والمخزن %.0f من %.0f ثانية، سيكبر وحده" % (have, target))
-                return True
-            if waited > 90.0:
-                raise IOError("لم يصل صوت كافٍ من المحطة خلال 90 ثانية، جرّب محطة أخرى")
+            if waited > PREBUFFER_GIVE_UP:
+                raise IOError(
+                    "لم يصل صوت كافٍ من المحطة خلال %.0f ثانية (وصل %.1f من %.0f)، جرّب محطة أخرى"
+                    % (waited, have, target))
             now = time.time()
             if now - last_status >= 0.5:
                 last_status = now
-                self.on_status("جاري التخزين: %.1f من %.0f ثانية" % (have, target))
+                self.on_status("جاري التخزين: %.0f من %.0f ثانية" % (have, target))
             time.sleep(0.15)
         return False
 
