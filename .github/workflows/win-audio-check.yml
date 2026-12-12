@@ -7,6 +7,11 @@ on:
   push:
     paths:
       - "win_check.py"
+      - "radio_dragon.py"
+      - "radio_engine.py"
+      - "volume.py"
+      - "devicevolume.py"
+      - "countries_ar.py"
       - "app/volume.py"
       - "app/radio_dragon.py"
       - "app/radio_engine.py"
