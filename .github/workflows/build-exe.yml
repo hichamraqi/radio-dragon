@@ -38,6 +38,22 @@ jobs:
         shell: pwsh
         run: ./tools/smoke_test.ps1 -Label "fresh build"
 
+      - name: Dump crash and app logs
+        if: always()
+        shell: pwsh
+        run: |
+          $found = $false
+          $lines = New-Object System.Collections.Generic.List[string]
+          Get-ChildItem -Path . -Recurse -File -Include *crash*.log,radio.log,app.log -ErrorAction SilentlyContinue |
+            ForEach-Object {
+              $found = $true
+              $lines.Add("===== " + $_.FullName + " =====")
+              $lines.Add((Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue))
+            }
+          if (-not $found) { $lines.Add("no crash or app log found") }
+          $lines | ForEach-Object { Write-Output $_ }
+          $lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
       - name: Make release artifacts
         shell: pwsh
         run: |
