@@ -1,3 +1,4 @@
 PyQt5==5.15.11
 miniaudio==1.61
 cffi>=1.15
+pycaw
