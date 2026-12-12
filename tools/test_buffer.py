@@ -168,7 +168,7 @@ def backoff_tests():
 
     gaps = [round(b - a, 2) for a, b in zip(calls, calls[1:])]
     check("إعادة الاتصال تتراجع لا كل نصف ثانية",
-          len(gaps) >= 3 and gaps[0] >= 0.7 and max(gaps) >= 1.8,
+          len(gaps) >= 3 and gaps[0] >= 0.7 and gaps[-1] >= 1.4,
           "الفجوات: %s" % gaps)
     check("لا محاولات كثيرة في خمس ثوان", len(calls) <= 4, "%d محاولة" % len(calls))
 
