@@ -176,6 +176,14 @@ API_TIMEOUT = 8
 API_ATTEMPTS = 1
 
 
+def emit_bridge_safely(bridge, signal_name, *args):
+    """إشارة من خيط المحرك بعد إغلاق النافذة: تُهمَل بدل إسقاط الخيط."""
+    try:
+        getattr(bridge, signal_name).emit(*args)
+    except RuntimeError:
+        pass
+
+
 def emit_safely(window, signal_name, *args):
     """إرسال من خيط خلفي قد يبقى حياً بعد إغلاق النافذة.
 
@@ -404,23 +412,33 @@ class VolumeSetter(threading.Thread):
         self._halt = True
         self._wake.set()
 
-    def _emit(self, signal, *args):
-        """إشارة من خيط الضبط قد تصل بعد إغلاق النافذة: جسم Qt يكون محذوفاً."""
+    def _emit(self, name, *args):
+        """إشارة من خيط الضبط قد تصل بعد إغلاق النافذة: جسم Qt يكون محذوفاً.
+
+        قراءة الإشارة نفسها (`self.bridge.volume_ready`) ترمي RuntimeError بعد
+        حذف الجسر، فالحماية كانت لا تعمل لأنها تُنفَّذ بعد القراءة. هنا تُقرأ
+        داخل الحماية، وإن فشلت يتوقف الخيط بدل أن يتكرر كل نصف ثانية.
+        """
+        try:
+            signal = getattr(self.bridge, name)
+        except RuntimeError:
+            self._halt = True
+            return
         try:
             signal.emit(*args)
         except RuntimeError:
-            pass
+            self._halt = True
 
     def run(self):
         try:
             self.control = volume_mod.VolumeControl(log=self.log)
         except Exception as exc:
             self.log("تعذر إنشاء التحكم بالصوت على خيط الضبط: %s" % exc)
-            self._emit(self.bridge.volume_ready, False, "",
+            self._emit("volume_ready", False, "",
                        "تعذر إنشاء التحكم بالصوت: %s" % exc)
             return
         self._emit(
-            self.bridge.volume_ready,
+            "volume_ready",
             bool(getattr(self.control, "import_ok", False)),
             getattr(self.control, "pycaw_version", "") or "",
             getattr(self.control, "reason", "") or "",
@@ -438,7 +456,7 @@ class VolumeSetter(threading.Thread):
             self.control.verify_again = False
             ok = self.control.set(level)
             self._emit(
-                self.bridge.volume_result,
+                "volume_result",
                 bool(ok),
                 int(self.control.session_level if self.control.session_level is not None else -1),
                 getattr(self.control, "reason", "") or "",
@@ -1049,11 +1067,11 @@ class RadioWindow(QMainWindow):
 
         self.engine = radio_engine.RadioEngine(
             log=self._engine_log,
-            on_status=lambda text: self.bridge.status.emit(text),
-            on_now_playing=lambda text: self.bridge.now_playing.emit(text),
-            on_stats=lambda kbps, buf, target, state: self.bridge.stats.emit(
+            on_status=lambda text: emit_bridge_safely(self.bridge, "status", text),
+            on_now_playing=lambda text: emit_bridge_safely(self.bridge, "now_playing", text),
+            on_stats=lambda kbps, buf, target, state: emit_bridge_safely(self.bridge, "stats",
                 kbps, buf, target, state),
-            on_audio_started=lambda: self.bridge.audio_started.emit(),
+            on_audio_started=lambda: emit_bridge_safely(self.bridge, "audio_started"),
         )
         # القرار الجديد ثلاثون ثانية. إعداد قديم محفوظ من واجهة سابقة (3..30)
         # لا يُستعمل إلا إذا اختاره هو بنفسه بعد هذا الإصدار.
@@ -1422,6 +1440,22 @@ class RadioWindow(QMainWindow):
                 menu.addAction(act)
             menu.addSeparator()
         self.list.setContextMenuPolicy(Qt.ActionsContextMenu)
+
+    def closeEvent(self, event):
+        """الإغلاق يوقف الخيوط قبل حذف النافذة.
+
+        بلا هذا، خيط الضبط وخيط المحرك يرسلان إشارة إلى جسر Qt محذوف، فيرمي
+        RuntimeError في الخيط ويظهر عطلاً عند الإغلاق في سجل المستخدم.
+        """
+        for name in ("volume_setter", "engine", "speaker"):
+            target = getattr(self, name, None)
+            stop = getattr(target, "stop", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception as exc:
+                    self._engine_log("تعذر إيقاف %s عند الإغلاق: %s" % (name, exc), emit=False)
+        super().closeEvent(event)
 
     # ---------------- القوائم والمحطات ----------------
 
