@@ -214,6 +214,70 @@ def stats_tests():
           str(seen[-1]) if seen else "لا شيء")
 
 
+
+def debounce_tests():
+    """نوبة نفاد واحدة تكبّر الهدف مرة واحدة، لا ثلاث مرات في 80 مللي ثانية."""
+    policy = re_mod.BufferPolicy(9.0)
+    t = 1000.0
+    grows = 0
+    for step in range(3):
+        if policy.on_underrun(now=t + step * 0.081):
+            grows += 1
+    check("نوبة نفاد واحدة تكبّر الهدف مرة واحدة", grows == 1 and policy.grows == 1,
+          "توسيع %d، الهدف %.0f" % (grows, policy.target))
+    expected = min(re_mod.BufferPolicy.MAX,
+                   max(re_mod.BufferPolicy.MIN, policy.start_target * re_mod.BufferPolicy.STEP_UP + 1.0))
+    check("الهدف بعد نوبة واحدة خطوة واحدة فقط",
+          abs(policy.target - expected) < 0.05, "%.1f (المتوقع %.1f)" % (policy.target, expected))
+
+    # نفاد جديد أثناء التعافي: لا توسيع
+    before = policy.target
+    grew = policy.on_underrun(now=t + 60.0)
+    check("لا توسيع أثناء التعافي من التوسيع السابق", not grew and policy.target == before,
+          "الهدف %.1f" % policy.target)
+
+    # بعد التعافي وانقضاء المهلة: خطوة جديدة مسموحة
+    policy.note_fill(policy.target, now=t + 61.0)
+    grew = policy.on_underrun(now=t + 90.0)
+    check("توسيع جديد بعد التعافي وانقضاء المهلة", grew and policy.target > before,
+          "الهدف %.1f" % policy.target)
+
+    # نداءات كثيرة في نوبة طويلة: خطوة واحدة لكل نوبة
+    policy = re_mod.BufferPolicy(10.0)
+    t = 500.0
+    for step in range(50):
+        policy.on_underrun(now=t + step * 0.05)
+    check("خمسون نداءً في نوبة واحدة = توسيع واحد", policy.grows == 1,
+          "توسيع %d، الهدف %.0f" % (policy.grows, policy.target))
+
+
+def slow_fill_tests():
+    """البطء المستمر يُنطق مرة، واللحاق لا يُنطق."""
+    watch = re_mod.FillRateWatch(now=0.0)
+    notes = []
+    fill = 0.0
+    for step in range(1, 30):
+        now = step * 1.0
+        fill += 0.3          # 30% من سرعة البث
+        text = watch.feed(fill, now=now)
+        if text:
+            notes.append(text)
+    check("البطء المستمر يُنطق مرة واحدة", len(notes) == 1, str(len(notes)))
+    check("النص يقول إن الشبكة هي المشكلة",
+          notes and "الشبكة" in notes[0] and "%" in notes[0], notes[0][:60] if notes else "")
+
+    watch = re_mod.FillRateWatch(now=0.0)
+    notes = []
+    fill = 0.0
+    for step in range(1, 30):
+        now = step * 1.0
+        fill += 1.0          # لحاق كامل بالبث
+        if watch.feed(fill, now=now):
+            notes.append("note")
+    check("اللحاق بالبث لا يُنطق", not notes, str(len(notes)))
+
+
+
 def main():
     policy_tests()
     prebuffer_tests()
@@ -221,6 +285,8 @@ def main():
     backoff_tests()
     retry_now_tests()
     stats_tests()
+    debounce_tests()
+    slow_fill_tests()
     failed = [name for name, ok_, _ in RESULTS if not ok_]
     print("")
     print("النتيجة: %d نجح، %d فشل" % (len(RESULTS) - len(failed), len(failed)))
