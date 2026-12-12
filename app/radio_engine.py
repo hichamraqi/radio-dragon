@@ -26,6 +26,7 @@ CHANNELS = 2
 SAMPLE_WIDTH = 2
 FRAME_BYTES = CHANNELS * SAMPLE_WIDTH
 MONITOR_INTERVAL = 0.25
+REBUILD_COOLDOWN = 3.0
 PCM_BUFFER_SECONDS = 12.0
 
 
@@ -406,6 +407,8 @@ class RadioEngine:
         self.on_stats = on_stats
         self.on_audio_started = on_audio_started
         self.device_name = ""
+        self.opened_device = ("", "")
+        self.resolve_note = ""
         self.prebuffer = 5
         self.max_buffer = 12
         self.station = None
@@ -421,6 +424,9 @@ class RadioEngine:
         self._decoder = None
         self._decode_alive = False
         self._worker = None
+        self._teardown = None
+        self._starting = False
+        self._t_press = None
         self._stop_evt = threading.Event()
         self._bytes_window = []
         self._stats_ignore_until = 0.0
@@ -452,13 +458,15 @@ class RadioEngine:
                     return d["id"], devs
         except Exception as exc:
             self.log("تعذر تحديد جهاز الإخراج: %s" % exc)
-        self.log("جهاز الإخراج (%s) غير موجود، سيُستخدم الافتراضي" % self.device_name)
+        self.resolve_note = self.device_name
+        self.log("جهاز الإخراج المختار (%s) غير موجود في قائمة miniaudio، سيُستخدم الافتراضي"
+                 % self.device_name)
         return None, None
 
     # ---------------- التشغيل ----------------
 
     def playing(self):
-        return self._device is not None
+        return self._device is not None or self._starting
 
     def _codec(self):
         codec = (self.station.get("codec") or "").strip().lower()
@@ -480,7 +488,8 @@ class RadioEngine:
         return kbps * 1000 // 8
 
     def play(self, station):
-        self.stop()
+        self._t_press = time.perf_counter()
+        self._request_stop(announce=False)
         self.station = station
         self.reconnects = 0
         self.rebuilds = 0
@@ -492,10 +501,14 @@ class RadioEngine:
         self._rate = 0.0
         self._rate_reports = 0
         self._stop_evt.clear()
+        self._starting = True
         self._worker = threading.Thread(target=self._run, daemon=True)
         self._worker.start()
 
     def _run(self):
+        teardown = self._teardown
+        if teardown is not None and teardown.is_alive():
+            teardown.join(5.0)
         try:
             self._open_source()
             if not self._wait_prebuffer():
@@ -568,44 +581,83 @@ class RadioEngine:
         next(gen)
         dev.start(gen)
         self._device = dev
+        self._starting = False
         self._devices_ref = devices
+        if self._t_press is not None:
+            self.log("من ضغط الزر إلى الصوت: %.0f مللي" % ((time.perf_counter() - self._t_press) * 1000))
+            self._t_press = None
         if self.on_audio_started is not None:
             try:
                 self.on_audio_started()
             except Exception as exc:
                 self.log("خطأ بعد بدء الصوت: %s" % exc)
+        # أي جهاز فُتح فعلاً؟ سطر واحد يجعل هذا معروفاً بلا تخمين.
+        opened = ""
+        try:
+            opened = miniaudio.ffi.string(dev._device.playback.name).decode("utf-8", "replace")
+        except Exception:
+            opened = ""
+        self.opened_device = (opened or (self.device_name or "الافتراضي"), str(device_id or ""))
+        self.log(
+            "جهاز الصوت المفتوح: %s | المعرّف: %s | الخلفية: %s | المطلوب: %s"
+            % (self.opened_device[0] or "؟", self.opened_device[1] or "افتراضي",
+               getattr(dev, "backend", "؟"), self.device_name or "الافتراضي"))
+        if self.resolve_note:
+            note, self.resolve_note = self.resolve_note, ""
+            self.on_status("الجهاز المختار «%s» غير متاح، شغّلت على الافتراضي" % note)
         name = self.station.get("name") or "محطة"
         self.on_status("يعمل: %s" % name)
         self.log("بدأ التشغيل: %s (%s)" % (name, self.station.get("url_resolved")))
 
     def _decode_loop(self, ring, fifo):
-        source = _RingSource(ring)
-        try:
-            stream = miniaudio.stream_any(
-                source,
-                source_format=self._source_format(),
-                output_format=miniaudio.SampleFormat.SIGNED16,
-                nchannels=CHANNELS,
-                sample_rate=SAMPLE_RATE,
-                frames_to_read=1024,
-            )
-            for frames in stream:
+        """يفكّ الترميز ما دام التشغيل قائماً.
+
+        كان يخرج من الحلقة عند أول انقطاع قصير في البيانات، فيراه المراقب ميتاً
+        ويعيد بناء الصوت: إغلاق الجهاز وفتحه كل ربع ثانية. هذا كان التقطيع
+        نفسه. الآن الانقطاع القصير يعني انتظاراً قصيراً، لا موتاً ولا إعادة بناء.
+        """
+        while not self._stop_evt.is_set():
+            source = _RingSource(ring)
+            try:
+                stream = miniaudio.stream_any(
+                    source,
+                    source_format=self._source_format(),
+                    output_format=miniaudio.SampleFormat.SIGNED16,
+                    nchannels=CHANNELS,
+                    sample_rate=SAMPLE_RATE,
+                    frames_to_read=1024,
+                )
+                for frames in stream:
+                    if self._stop_evt.is_set():
+                        break
+                    fifo.push(frames.tobytes())
+            except Exception as exc:
                 if self._stop_evt.is_set():
                     break
-                fifo.push(frames.tobytes())
-        except Exception as exc:
-            if not self._stop_evt.is_set():
-                self.log("توقف فك الترميز: %s" % exc)
-        finally:
-            self._decode_alive = False
+                self.log("انقطاع مؤقت في فك الترميز (لا إعادة بناء): %s" % exc)
+                time.sleep(0.05)
+                continue
+            if self._stop_evt.is_set():
+                break
+            time.sleep(0.02)
+        self._decode_alive = False
 
     def _monitor(self):
         quiet_since = None
+        underrun_logged = False
+        last_rebuild = 0.0
         while not self._stop_evt.is_set():
             time.sleep(MONITOR_INTERVAL)
             if self._stop_evt.is_set():
                 return
             if not self._decode_alive:
+                if self._device is None or self._starting:
+                    # لا جهاز صوت بعد: أثناء التخزين المؤقت أو الانتقال لا شيء نعيد بناءه.
+                    continue
+                if time.time() - last_rebuild < REBUILD_COOLDOWN:
+                    # إعادة بناء واحدة لكل انقطاع، لا عاصفة كل ربع ثانية.
+                    continue
+                last_rebuild = time.time()
                 self._rebuild_decoder()
                 quiet_since = None
                 continue
@@ -613,17 +665,30 @@ class RadioEngine:
                      and (self._ring is None or self._ring.size() == 0))
             if empty:
                 quiet_since = quiet_since or time.time()
+                if not underrun_logged:
+                    underrun_logged = True
+                    self.log(
+                        "انقطاع صوتي: نفد المخزن (fifo=%d بايت، ring=%d بايت)"
+                        % (self._fifo.level() if self._fifo else -1,
+                           self._ring.size() if self._ring else -1)
+                    )
                 if time.time() - quiet_since > 20:
                     self.on_status("المحطة لا ترسل صوتاً منذ 20 ثانية")
                     quiet_since = None
             else:
+                if underrun_logged:
+                    underrun_logged = False
+                    self.log("عاد الصوت بعد انقطاع المخزن")
                 quiet_since = None
 
     def _rebuild_decoder(self):
         self.rebuilds += 1
         self.log("إعادة بناء فك الترميز (مرة %d)" % self.rebuilds)
         self.on_status("إعادة بناء الصوت بعد انقطاع (%d)" % self.rebuilds)
-        self._stop_device()
+        closing = self._stop_device()
+        if closing is not None and closing.is_alive():
+            # فتح جهاز جديد قبل إغلاق القديم كان يخفق أو يقطع الصوت.
+            closing.join(3.0)
         if self._stop_evt.is_set() or self._ring is None or self._fifo is None:
             return
         self._decode_alive = True
@@ -638,15 +703,30 @@ class RadioEngine:
             self.stop()
 
     def _stop_device(self):
+        """إغلاق جهاز الصوت قد يحجز الخيط مئات المللي ثانية،
+        فلا يُغلق على خيط الواجهة أبداً، بل على خيط قصير يُنتظر قبل الفتح التالي."""
         dev, self._device = self._device, None
-        if dev is not None:
+        if dev is None:
+            return None
+
+        def _close():
+            t0 = time.perf_counter()
             try:
                 dev.stop()
+            except Exception:
+                pass
+            try:
                 dev.close()
             except Exception:
                 pass
+            self.log("إغلاق جهاز الصوت: %.0f مللي" % ((time.perf_counter() - t0) * 1000))
 
-    def stop(self):
+        thread = threading.Thread(target=_close, daemon=True)
+        self._teardown = thread
+        thread.start()
+        return thread
+
+    def _request_stop(self, announce=True):
         self._stop_evt.set()
         if self._reader is not None:
             self._reader.stop()
@@ -657,10 +737,15 @@ class RadioEngine:
         self._ring = None
         self._fifo = None
         self._decode_alive = False
+        self._starting = False
         if self._recorder is not None:
             self.stop_recording()
-        self.on_status("متوقف")
-        self.on_now_playing("")
+        if announce:
+            self.on_status("متوقف")
+            self.on_now_playing("")
+
+    def stop(self):
+        self._request_stop(announce=True)
 
     # ---------------- التسجيل ----------------
 
