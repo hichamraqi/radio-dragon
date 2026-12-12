@@ -55,11 +55,11 @@ def make_engine():
 
 
 def policy_tests():
-    policy = re_mod.BufferPolicy(5.0)
-    check("الهدف يبدأ من القيمة المضبوطة", policy.target == 5.0, "%.1f" % policy.target)
+    policy = re_mod.BufferPolicy(12.0)
+    check("الهدف يبدأ من القيمة المضبوطة", policy.target == 12.0, "%.1f" % policy.target)
     policy.on_underrun()
     grew_once = policy.target
-    check("نفاد واحد يكبّر الهدف", grew_once > 5.0, "%.1f" % grew_once)
+    check("نفاد واحد يكبّر الهدف", grew_once > 12.0, "%.1f" % grew_once)
     for _ in range(20):
         policy.on_underrun()
     check("الهدف لا يتجاوز الحد الأقصى", policy.target <= re_mod.BufferPolicy.MAX,
@@ -77,61 +77,48 @@ def policy_tests():
 
 
 def prebuffer_tests():
-    engine = make_engine()
-    engine._bytes_per_second = lambda: 1000  # ثانية = 1000 بايت، تسهيلاً للحساب
-    engine.policy.target = 6.0
-    engine._ring = GrowingRing(10000)  # سريع: يصل الهدف فوراً
-    t0 = time.time()
-    started = engine._wait_prebuffer()
-    elapsed = time.time() - t0
-    check("يبدأ فوراً عندما يمتلئ الهدف", started and elapsed < 1.0, "%.2f ث" % elapsed)
-
-    engine = make_engine()
-    engine._bytes_per_second = lambda: 1000
-    engine.policy.target = 6.0
-    engine._ring = GrowingRing(2000)  # يحتاج 3 ثوان ليجمع 6 ثوان
-    t0 = time.time()
-    started = engine._wait_prebuffer()
-    elapsed = time.time() - t0
-    check("لا يبدأ قبل امتلاء الهدف", started and 2.0 <= elapsed <= 5.0, "%.2f ث" % elapsed)
-
-    # رابط بطيء جداً: لا يصل الهدف أبداً، فيجب أن يبدأ عند مهلة أول صوت
-    old_min, old_deadline = re_mod.FIRST_SOUND_MINIMUM, re_mod.FIRST_SOUND_DEADLINE
-    re_mod.FIRST_SOUND_MINIMUM, re_mod.FIRST_SOUND_DEADLINE = 0.2, 0.5
+    old_pre, old_give = re_mod.PREBUFFER_SECONDS, re_mod.PREBUFFER_GIVE_UP
+    old_min, old_max = re_mod.PREBUFFER_MIN, re_mod.PREBUFFER_MAX
+    re_mod.PREBUFFER_SECONDS, re_mod.PREBUFFER_GIVE_UP = 2.0, 60.0
+    re_mod.PREBUFFER_MIN, re_mod.PREBUFFER_MAX = 0.5, 60.0
     try:
         engine = make_engine()
-        engine._bytes_per_second = lambda: 1000
-        engine.policy.target = 30.0
-        engine._ring = GrowingRing(400)  # 0.4 ثانية في الثانية
+        engine._bytes_per_second = lambda: 1000  # ثانية = 1000 بايت
+        engine._ring = GrowingRing(10000)  # سريع: يصل الهدف فوراً
         t0 = time.time()
         started = engine._wait_prebuffer()
         elapsed = time.time() - t0
-        check("رابط بطيء: يبدأ عند مهلة أول صوت لا بعد 30 ثانية",
-              started and elapsed < 2.0, "%.2f ث" % elapsed)
-    finally:
-        re_mod.FIRST_SOUND_MINIMUM, re_mod.FIRST_SOUND_DEADLINE = old_min, old_deadline
+        check("يبدأ فوراً عندما يمتلئ الهدف", started and elapsed < 1.0, "%.2f ث" % elapsed)
 
-    # لا صوت إطلاقاً: يفشل بخطأ واضح بعد 90 ثانية (نقصّرها هنا)
-    engine = make_engine()
-    engine._bytes_per_second = lambda: 1000
-    engine.policy.target = 6.0
-    engine._ring = GrowingRing(0)
-    original = time.time
-    fake = [original()]
-    try:
-        def fast_time():
-            fake[0] += 5.0
-            return fake[0]
+        engine = make_engine()
+        engine.prebuffer = 2
+        engine._bytes_per_second = lambda: 1000
+        engine._ring = GrowingRing(1000)  # ثانية لكل ثانية
+        t0 = time.time()
+        started = engine._wait_prebuffer()
+        elapsed = time.time() - t0
+        check("لا يبدأ قبل امتلاء الهدف", started and 1.6 <= elapsed <= 3.5, "%.2f ث" % elapsed)
 
-        re_mod.time.time = fast_time
+        engine = make_engine()
+        engine.prebuffer = 2
+        engine._bytes_per_second = lambda: 1000
+        engine._ring = GrowingRing(100)
+        re_mod.PREBUFFER_GIVE_UP = 0.6
+        raised = False
         try:
             engine._wait_prebuffer()
-            raised = False
         except IOError:
             raised = True
-        check("لا صوت: خطأ واضح لا انتظار أبدي", raised)
+        check("رابط بطيء: لا بدء بمخزن ناقص بل خطأ صريح", raised)
+        re_mod.PREBUFFER_GIVE_UP = 60.0
     finally:
-        re_mod.time.time = original
+        re_mod.PREBUFFER_SECONDS, re_mod.PREBUFFER_GIVE_UP = old_pre, old_give
+        re_mod.PREBUFFER_MIN, re_mod.PREBUFFER_MAX = old_min, old_max
+
+    check("الهدف الافتراضي ثلاثون ثانية", re_mod.PREBUFFER_SECONDS == 30.0,
+          "%.0f" % re_mod.PREBUFFER_SECONDS)
+    check("أرضية الهدف لا تنزل تحت عشر ثوان",
+          re_mod.BufferPolicy.MIN >= 10.0, "%.0f" % re_mod.BufferPolicy.MIN)
 
 
 def fill_tests():
