@@ -48,8 +48,35 @@ jobs:
           Get-PnpDevice -Class AudioEndpoint | Format-Table -AutoSize Status, FriendlyName
           Get-Service Audiosrv | Format-Table -AutoSize Status, Name
 
+      # الخرج يُكتب في سجل وملخص التشغيل، فما يفشل هنا يُقرأ من صفحة التشغيل
+      # مباشرة بدل البحث في سجل مطوي. وتقرير الفحص يُرفع كأثر للتنزيل.
       - name: Run the Windows checks
+        id: checks
+        continue-on-error: true
+        shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
           PYTHONIOENCODING: utf-8
-        run: python win_check.py
+        run: |
+          python win_check.py 2>&1 | Tee-Object -FilePath win-check.log
+          $code = $LASTEXITCODE
+          "" | Out-File -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          "### نتيجة فحص ويندوز" | Out-File -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          Get-Content win-check.log | Where-Object { $_ -match "^(FAIL|فشل|النتيجة|Traceback|  File )" } |
+            Select-Object -First 200 | Out-File -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          "exit code: $code" | Out-File -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          exit $code
+
+      - name: Upload check report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-check-report
+          path: |
+            win-check.log
+            win-check-report.txt
+          if-no-files-found: warn
+
+      - name: Fail if the checks failed
+        if: steps.checks.outcome == 'failure'
+        run: exit 1
