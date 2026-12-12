@@ -172,6 +172,18 @@ API_TIMEOUT = 12
 API_ATTEMPTS = 2
 
 
+def emit_safely(window, signal_name, *args):
+    """إرسال من خيط خلفي قد يبقى حياً بعد إغلاق النافذة.
+
+    بعد الإغلاق يُحذف جسم Qt، فأي emit يرفع RuntimeError داخل خيط لا يقرأه أحد،
+    ويكتب أثراً في المخرجات. هذا يُسكته بلا أن يخفي شيئاً آخر.
+    """
+    try:
+        getattr(window.bridge, signal_name).emit(*args)
+    except Exception:
+        pass
+
+
 def api_get(path, params=None, timeout=API_TIMEOUT, attempts=API_ATTEMPTS):
     """طلب من دليل المحطات: مهلة محددة، ومحاولة ثانية، ثم رسالة يقول فيها ما يفعله.
 
@@ -1391,9 +1403,9 @@ class RadioWindow(QMainWindow):
                 data = fetch_stations(country_code)
                 if data:
                     save_cached_stations(country_code, data)
-                self.bridge.stations.emit("country", data, "")
+                emit_safely(self, "stations", "country", data, "")
             except Exception as exc:
-                self.bridge.stations.emit("country", [], str(exc))
+                emit_safely(self, "stations", "country", [], str(exc))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1834,9 +1846,9 @@ class RadioWindow(QMainWindow):
 
         def work():
             try:
-                self.bridge.countries.emit(fetch_countries(), "")
+                emit_safely(self, "countries", fetch_countries(), "")
             except Exception as exc:
-                self.bridge.countries.emit([], str(exc))
+                emit_safely(self, "countries", [], str(exc))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1869,9 +1881,9 @@ class RadioWindow(QMainWindow):
 
         def work():
             try:
-                self.bridge.devices.emit(self.engine.devices(), "")
+                emit_safely(self, "devices", self.engine.devices(), "")
             except Exception as exc:
-                self.bridge.devices.emit([], str(exc))
+                emit_safely(self, "devices", [], str(exc))
 
         threading.Thread(target=work, daemon=True).start()
 
