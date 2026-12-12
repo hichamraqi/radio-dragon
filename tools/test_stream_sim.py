@@ -141,6 +141,8 @@ def run_case(name, rate_ratio, stall_every=0.0, stall_for=0.0, seconds=12.0, kbp
         on_stats=lambda *a: stats.append((time.time(),) + a),
     )
     engine.prebuffer = 5
+    if os.environ.get("SIM_PREBUFFER"):
+        re_mod.PREBUFFER_SECONDS = float(os.environ["SIM_PREBUFFER"])
     engine.policy = re_mod.BufferPolicy(policy_start)
     if frozen:
         engine.policy.STEP_UP = 1.0
