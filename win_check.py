@@ -620,7 +620,10 @@ def real_device_roundtrip(devicevolume_mod):
     for ident, name in devices:
         print("   - %s" % name)
     if not devices:
-        fail("دورة مستوى الأجهزة", "لا جهاز إخراج نشط: %s" % (control.reason or "بلا سبب"))
+        # جهاز بلا نقطة إخراج (مثل مشغّل CI) لا يستطيع اختبار الضبط الحقيقي،
+        # وهذا تخطٍّ صريح لا فشل: المنطق نفسه مُختبَر فوق pycaw مزيّف.
+        skip("دورة مستوى الأجهزة", "لا جهاز إخراج نشط: %s" % (control.reason or "بلا سبب"))
+        return
         return
     for ident, name in devices[:2]:
         original = control.get_level(ident)
