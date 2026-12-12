@@ -3,3 +3,4 @@ __pycache__/
 build/
 dist/
 base_version.txt
+RadioDragon-crash.log

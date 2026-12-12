@@ -27,14 +27,9 @@ jobs:
         id: ver
         shell: pwsh
         run: |
-          $v = python -c "import re,sys;print(re.search(r'APP_VERSION = \"([^\"]+)\"', open('app/appinfo.py', encoding='utf-8').read()).group(1))"
+          $v = python tools/read_version.py --write
           "version=$v" >> $env:GITHUB_OUTPUT
-          $v
-
-      - name: Write base version into the build
-        shell: pwsh
-        run: |
-          "${{ steps.ver.outputs.version }}" | Out-File -FilePath base_version.txt -Encoding utf8 -NoNewline
+          "version=$v" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Build onedir bundle
         run: pyinstaller --noconfirm --clean RadioDragon.spec
@@ -47,7 +42,7 @@ jobs:
         shell: pwsh
         run: |
           python tools/make_artifacts.py dist\RadioDragon dist
-          Get-ChildItem dist\*.zip | ForEach-Object { "$($_.Name) $($_.Length)" } |
+          Get-ChildItem dist\*.zip | ForEach-Object { "$($_.Name) $($_.Length) bytes" } |
             Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Simulate a code-only update over the installed bundle
@@ -65,15 +60,13 @@ jobs:
         run: |
           $v = "${{ steps.ver.outputs.version }}"
           $tag = "v$v"
+          $notes = "Radio Dragon $tag`n`n"
+          $notes += "- RadioDragon-base-$v.zip : the whole program. Unzip once, run RadioDragon.exe from inside the folder.`n"
+          $notes += "- RadioDragon-code-$v.zip : code only, about 25 KB. Replaces the files in _internal\appcode.`n"
+          $notes += "- Inside the app, Ctrl+U downloads and installs the code update by itself.`n"
+          $notes | Out-File -FilePath release_notes.md -Encoding utf8
           gh release delete $tag --yes --cleanup-tag 2>$null
-          $notes = @"
-          Radio Dragon $tag
-
-          - base: RadioDragon-base-$v.zip — the full program, unzip once and run RadioDragon.exe.
-          - code: RadioDragon-code-$v.zip — code only (a few tens of KB), replaces the files in _internal\appcode.
-          - the program updates itself: Ctrl+U inside the app.
-          "@
-          gh release create $tag "dist\RadioDragon-base-$v.zip" "dist\RadioDragon-code-$v.zip" --title "Radio Dragon $tag" --notes $notes
+          gh release create $tag "dist\RadioDragon-base-$v.zip" "dist\RadioDragon-code-$v.zip" --title "Radio Dragon $tag" --notes-file release_notes.md
           "release=https://github.com/${{ github.repository }}/releases/tag/$tag" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - uses: actions/upload-artifact@v4
