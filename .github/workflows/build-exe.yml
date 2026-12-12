@@ -23,48 +23,62 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pyinstaller
 
-      - name: Build one-file windowed exe
+      - name: Read the app version
+        id: ver
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean --onefile --windowed `
-            --name RadioDragon `
-            --collect-all miniaudio `
-            --hidden-import countries_ar `
-            --hidden-import radio_engine `
-            radio_dragon.py
+          $v = python -c "import re,sys;print(re.search(r'APP_VERSION = \"([^\"]+)\"', open('app/appinfo.py', encoding='utf-8').read()).group(1))"
+          "version=$v" >> $env:GITHUB_OUTPUT
+          $v
 
-      - name: Smoke test that the exe starts and stays up
+      - name: Write base version into the build
         shell: pwsh
         run: |
-          if (-not (Test-Path "dist\RadioDragon.exe")) { throw "exe missing" }
-          function Test-Run($platform) {
-            if ($platform) { $env:QT_QPA_PLATFORM = $platform } else { Remove-Item Env:\QT_QPA_PLATFORM -ErrorAction SilentlyContinue }
-            $p = Start-Process -FilePath "dist\RadioDragon.exe" -PassThru
-            Start-Sleep -Seconds 25
-            if ($p.HasExited) { return $false }
-            Stop-Process -Id $p.Id -Force
-            return $true
-          }
-          if (Test-Run "offscreen") { "smoke: started with offscreen platform" }
-          elseif (Test-Run $null) { "smoke: started with default platform" }
-          else { throw "exe does not start" }
+          "${{ steps.ver.outputs.version }}" | Out-File -FilePath base_version.txt -Encoding utf8 -NoNewline
 
-      - name: Report size
+      - name: Build onedir bundle
+        run: pyinstaller --noconfirm --clean RadioDragon.spec
+
+      - name: Smoke test the bundle
+        shell: pwsh
+        run: ./tools/smoke_test.ps1 -Label "fresh build"
+
+      - name: Make release artifacts
         shell: pwsh
         run: |
-          $f = Get-Item "dist\RadioDragon.exe"
-          "size_bytes=$($f.Length)" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          python tools/make_artifacts.py dist\RadioDragon dist
+          Get-ChildItem dist\*.zip | ForEach-Object { "$($_.Name) $($_.Length)" } |
+            Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
-      - name: Attach the exe to a release
+      - name: Simulate a code-only update over the installed bundle
+        shell: pwsh
+        run: |
+          $code = Get-ChildItem dist\RadioDragon-code-*.zip | Select-Object -First 1
+          Expand-Archive -Path $code.FullName -DestinationPath dist\RadioDragon\_internal\appcode -Force
+          Remove-Item dist\RadioDragon\_internal\appcode\manifest.json -ErrorAction SilentlyContinue
+          ./tools/smoke_test.ps1 -Label "after code update"
+
+      - name: Publish the release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete v1.0 --yes --cleanup-tag 2>$null
-          gh release create v1.0 "dist\RadioDragon.exe" --title "Radio Dragon v1.0" --notes "One-file Windows build of radio_dragon.py (PyQt5 + miniaudio)."
-          "asset=https://github.com/${{ github.repository }}/releases/download/v1.0/RadioDragon.exe" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          $v = "${{ steps.ver.outputs.version }}"
+          $tag = "v$v"
+          gh release delete $tag --yes --cleanup-tag 2>$null
+          $notes = @"
+          Radio Dragon $tag
+
+          - base: RadioDragon-base-$v.zip — the full program, unzip once and run RadioDragon.exe.
+          - code: RadioDragon-code-$v.zip — code only (a few tens of KB), replaces the files in _internal\appcode.
+          - the program updates itself: Ctrl+U inside the app.
+          "@
+          gh release create $tag "dist\RadioDragon-base-$v.zip" "dist\RadioDragon-code-$v.zip" --title "Radio Dragon $tag" --notes $notes
+          "release=https://github.com/${{ github.repository }}/releases/tag/$tag" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - uses: actions/upload-artifact@v4
         with:
           name: RadioDragon-windows-x64
-          path: dist/RadioDragon.exe
+          path: |
+            dist/RadioDragon-base-*.zip
+            dist/RadioDragon-code-*.zip

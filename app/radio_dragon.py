@@ -9,6 +9,7 @@
 import json
 import logging
 import os
+import platform
 import re
 import sys
 import threading
@@ -39,12 +40,15 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+import appinfo
 import countries_ar
 import radio_engine
+import updater
 
-APP_NAME = "راديو التنين"
-APP_ID = "RadioDragon"
-USER_AGENT = "RadioDragon/1.0"
+APP_NAME = appinfo.APP_NAME
+APP_ID = appinfo.APP_ID
+USER_AGENT = appinfo.USER_AGENT
+APP_VERSION = appinfo.APP_VERSION
 MIRRORS = [
     "https://de1.api.radio-browser.info",
     "https://at1.api.radio-browser.info",
@@ -89,6 +93,49 @@ def setup_logging():
         )
     except Exception:
         pass
+
+
+def log_environment():
+    """يسجّل معلومات الجهاز والتشغيل، فتكفي قراءة السجل لتشخيص عطل من بعيد."""
+    log("---- بدء تشغيل %s %s ----" % (APP_ID, APP_VERSION))
+    for label, value in (
+        ("frozen", getattr(sys, "frozen", False)),
+        ("exe", sys.executable),
+        ("argv", sys.argv),
+        ("windows", platform.platform()),
+        ("python", sys.version.replace("\n", " ")),
+        ("appcode", updater.appcode_dir()),
+        ("base_version", updater.base_version()),
+    ):
+        try:
+            log("%s=%s" % (label, value))
+        except Exception:
+            pass
+    try:
+        from PyQt5.QtCore import PYQT_VERSION_STR, QT_VERSION_STR
+
+        log("qt=%s pyqt=%s" % (QT_VERSION_STR, PYQT_VERSION_STR))
+    except Exception as exc:
+        log("تعذر قراءة إصدار Qt: %s" % exc)
+    try:
+        import ctypes
+
+        for dll in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+            try:
+                ctypes.WinDLL(dll)
+                log("dll %s: ok" % dll)
+            except Exception as exc:
+                log("dll %s: FAILED (%s)" % (dll, exc))
+    except Exception:
+        pass
+    try:
+        from PyQt5.QtCore import QLibraryInfo
+
+        plugins = QLibraryInfo.location(QLibraryInfo.PluginsPath)
+        log("qt_plugins=%s" % plugins)
+        log("qwindows=%s" % os.path.exists(os.path.join(plugins, "platforms", "qwindows.dll")))
+    except Exception as exc:
+        log("تعذر قراءة مجلد ملحقات Qt: %s" % exc)
 
 
 def log(message):
@@ -313,6 +360,7 @@ class Bridge(QObject):
     played = pyqtSignal(object)
     announce = pyqtSignal(str)
     logline = pyqtSignal(str)
+    restart_requested = pyqtSignal()
 
 
 class StationList(QListWidget):
@@ -498,6 +546,7 @@ class RadioWindow(QMainWindow):
         self.bridge.played.connect(self._on_station_played)
         self.bridge.announce.connect(self.speaker.speak)
         self.bridge.logline.connect(self._append_log)
+        self.bridge.restart_requested.connect(self._restart_now)
         self.bridge.status.connect(lambda t: self._engine_log("حالة: %s" % t, emit=False))
 
         self.log_lines = []
@@ -510,6 +559,8 @@ class RadioWindow(QMainWindow):
         self.timer.start(10000)
 
         self._load_stations(self.cfg.get("country") or "MA", self.cfg.get("view") or "country")
+        if self.cfg.get("auto_update", True) and time.time() - float(self.cfg.get("last_update_check") or 0) > 86400:
+            self._update_check(manual=False)
         log("بدأ التطبيق")
 
     # ---------------- سجل ----------------
@@ -556,6 +607,7 @@ class RadioWindow(QMainWindow):
         self.act_folder = self._action("فتح مجلد التسجيلات", self.open_recordings, "Ctrl+J")
         self.act_reconnect = self._action("إعادة الاتصال بالمحطة", self.reconnect, "F5")
         self.act_log = self._action("عرض السجل", self.show_log, "Ctrl+L")
+        self.act_update = self._action("البحث عن تحديث البرنامج", self.check_updates, "Ctrl+U")
         self.act_help = self._action("مساعدة", self.show_help, "F1")
         self.act_reload = self._action("إعادة تحميل قائمة المحطات", self.reload_stations, "Ctrl+R")
         self.act_quit = self._action("خروج", self.close, "Ctrl+Q")
@@ -565,7 +617,7 @@ class RadioWindow(QMainWindow):
              self.act_history, self.act_announce],
             [self.act_country, self.act_reload, self.act_filter, self.act_fav_show, self.act_fav_toggle],
             [self.act_device, self.act_buffer, self.act_info, self.act_folder],
-            [self.act_reconnect, self.act_log, self.act_help, self.act_quit],
+            [self.act_reconnect, self.act_log, self.act_update, self.act_help, self.act_quit],
         ]
         flat = []
         for group in groups:
@@ -928,6 +980,79 @@ class RadioWindow(QMainWindow):
         text = "\n".join(self.log_lines) or "السجل فارغ"
         TextViewDialog(self, "السجل", text).exec_()
 
+    # ---------------- التحديث ----------------
+
+    def _announce(self, text):
+        self.bridge.announce.emit(text)
+        self.bridge.status.emit(text)
+
+    def check_updates(self):
+        self._announce("أبحث عن تحديث…")
+        self._update_check(manual=True)
+
+    def _update_check(self, manual=False):
+        """يقرأ آخر إصدار من GitHub. مع manual=True يثبّت، وبدونه يعلن فقط."""
+
+        def work():
+            try:
+                info = updater.latest_release()
+            except Exception as exc:
+                log("تعذر البحث عن تحديث: %s" % exc)
+                if manual:
+                    self.bridge.announce.emit("تعذر البحث عن تحديث. تحقق من الاتصال.")
+                return
+            self.cfg["last_update_check"] = time.time()
+            save_config(self.cfg)
+            version = info.get("version") or ""
+            if not updater.is_newer(version, APP_VERSION):
+                if manual:
+                    self.bridge.announce.emit("أنت على آخر إصدار: %s" % APP_VERSION)
+                return
+            log("يوجد تحديث: %s" % version)
+            if manual:
+                self._install_update(info)
+            else:
+                self.bridge.announce.emit("يوجد تحديث %s. اضغط Ctrl+U لتثبيته." % version)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _install_update(self, info):
+        asset = info.get("code") or {}
+        url = asset.get("browser_download_url") or ""
+        if not url:
+            self.bridge.announce.emit("هذا الإصدار يحتاج نسخة كاملة. نزّلها من صفحة الإصدارات.")
+            return
+        size_kb = max(1, int((asset.get("size") or 0) / 1024))
+        self.bridge.announce.emit("أنزّل التحديث، حجمه %d كيلوبايت." % size_kb)
+
+        def work():
+            path = ""
+            try:
+                path = updater.download(url)
+                version = updater.apply_code_zip(path)
+            except Exception as exc:
+                log("تعذر التحديث: %s" % exc)
+                self.bridge.announce.emit("تعذر التحديث: %s" % exc)
+                return
+            finally:
+                if path:
+                    try:
+                        os.remove(path)
+                    except Exception:
+                        pass
+            log("تم تحديث الكود إلى %s" % version)
+            self.bridge.announce.emit("تم تحديث الكود إلى %s. أعيد التشغيل الآن." % version)
+            time.sleep(2.5)
+            if updater.restart():
+                self.bridge.restart_requested.emit()
+            else:
+                self.bridge.announce.emit("أغلق البرنامج وافتحه من جديد لتشغيل التحديث.")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _restart_now(self):
+        self.close()
+
     def show_help(self):
         text = (
             "كيف تستخدم راديو التنين\n\n"
@@ -943,6 +1068,7 @@ class RadioWindow(QMainWindow):
             "7. البرنامج يعلن اسم الأغنية عند تغيّرها بصوت NVDA. لإيقاف هذا الإعلان أو تشغيله: Alt+A.\n"
             "8. إذا تقطّع الصوت: زد مدة المخزن المؤقت من قائمة السياق، أو اضغط F5 لإعادة الاتصال.\n"
             "9. كل الأوامر موجودة في قائمة السياق، ومفتاحها معروض بجانب اسمها.\n"
+            "10. لتحديث البرنامج دون تنزيل نسخة كاملة: Ctrl+U. ينزل الكود الجديد وحده ويعيد التشغيل.\n"
             "10. للتنقل بين القائمة وسطر الحالة استخدم Tab، لكنك لا تحتاج ذلك: كل الأوامر في قائمة السياق.\n"
         )
         TextViewDialog(self, "مساعدة", text).exec_()
@@ -1027,26 +1153,26 @@ class RadioWindow(QMainWindow):
 
 def main():
     setup_logging()
+    log_environment()
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
     app.setLayoutDirection(Qt.RightToLeft)
     font = QFont("Segoe UI", 11)
     app.setFont(font)
 
-    def hook(exc_type, exc_value, exc_tb):
-        import traceback
-        text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-        log("خطأ غير متوقع: %s" % text)
+    if sys.excepthook is sys.__excepthook__:
         try:
-            QMessageBox.critical(None, "خطأ", "حدث خطأ:\n%s" % exc_value)
+            import crashlog
+
+            crashlog.install()
         except Exception:
             pass
 
-    sys.excepthook = hook
     window = RadioWindow()
     window.show()
-    sys.exit(app.exec_())
+    return app.exec_()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
