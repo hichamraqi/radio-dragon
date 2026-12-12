@@ -468,7 +468,7 @@ class VolumeSetter(threading.Thread):
 class Bridge(QObject):
     status = pyqtSignal(str)
     now_playing = pyqtSignal(str)
-    stats = pyqtSignal(int, int)
+    stats = pyqtSignal(int, int, int, str)
     stations = pyqtSignal(str, object, str)
     countries = pyqtSignal(object, str)
     devices = pyqtSignal(object, str)
@@ -961,6 +961,8 @@ class RadioWindow(QMainWindow):
         self.now_playing_text = ""
         self.rate_kbps = 0
         self.buffer_seconds = 0
+        self.buffer_target = 0
+        self.buffer_state = ""
         self.last_status = "متوقف"
         self.loading = False
         self.recording_started = None
@@ -1060,7 +1062,8 @@ class RadioWindow(QMainWindow):
             log=self._engine_log,
             on_status=lambda text: self.bridge.status.emit(text),
             on_now_playing=lambda text: self.bridge.now_playing.emit(text),
-            on_stats=lambda kbps, buf: self.bridge.stats.emit(kbps, buf),
+            on_stats=lambda kbps, buf, target, state: self.bridge.stats.emit(
+                kbps, buf, target, state),
             on_audio_started=lambda: self.bridge.audio_started.emit(),
         )
         self.engine.prebuffer = int(self.cfg.get("prebuffer") or 8)
@@ -2178,9 +2181,11 @@ class RadioWindow(QMainWindow):
             self._last_title_announce = time.time()
             self.bridge.announce.emit("الآن: %s" % text)
 
-    def _on_stats(self, kbps, buffer_seconds):
+    def _on_stats(self, kbps, buffer_seconds, target_seconds=0, state=""):
         self.rate_kbps = kbps
         self.buffer_seconds = buffer_seconds
+        self.buffer_target = target_seconds
+        self.buffer_state = state
 
     def _refresh_status(self, force=True):
         lines = []
@@ -2192,8 +2197,13 @@ class RadioWindow(QMainWindow):
             extra = []
             if self.rate_kbps:
                 extra.append("الشبكة: %d كيلوبت/ث" % self.rate_kbps)
-            if self.buffer_seconds:
-                extra.append("المخزن: %d ث" % self.buffer_seconds)
+            if self.buffer_seconds or self.buffer_target:
+                if self.buffer_target:
+                    extra.append("المخزن: %d من %d ث" % (self.buffer_seconds, self.buffer_target))
+                else:
+                    extra.append("المخزن: %d ث" % self.buffer_seconds)
+            if self.buffer_state:
+                extra.append("حالة المخزن: %s" % self.buffer_state)
             if self.engine.recording():
                 extra.append("تسجيل جارٍ")
             if self.engine.reconnects:
