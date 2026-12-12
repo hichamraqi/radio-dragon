@@ -18,7 +18,7 @@ Start-Sleep -Seconds 25
 $alive = -not $p.HasExited
 if ($alive) { Stop-Process -Id $p.Id -Force }
 
-$log = Join-Path $appdata "RadioDragon\radio.log"
+$log = Join-Path $appdata "RadioDragon\app.log"
 $crash = Join-Path $appdata "RadioDragon\crash.log"
 $crashExe = Join-Path $Bundle "RadioDragon-crash.log"
 
@@ -27,7 +27,7 @@ if (Test-Path $crashExe) { Get-Content $crashExe -Raw; throw "crash log next to 
 if (-not (Test-Path $log)) { throw "no log written during $Label" }
 
 $text = Get-Content $log -Raw -Encoding UTF8
-if ($text -notmatch "بدأ التطبيق") { $text; throw "app never reached the main window during $Label" }
+if ($text -notmatch "بدأت حلقة الأحداث") { $text; throw "app never reached the main window during $Label" }
 if (-not $alive) { $text; throw "app exited before the check during $Label" }
 
 "smoke ok ($Label)"
