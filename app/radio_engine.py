@@ -399,11 +399,12 @@ class RadioEngine:
         "vorbis": miniaudio.FileFormat.VORBIS,
     }
 
-    def __init__(self, log, on_status, on_now_playing, on_stats):
+    def __init__(self, log, on_status, on_now_playing, on_stats, on_audio_started=None):
         self.log = log
         self.on_status = on_status
         self.on_now_playing = on_now_playing
         self.on_stats = on_stats
+        self.on_audio_started = on_audio_started
         self.device_name = ""
         self.prebuffer = 5
         self.max_buffer = 12
@@ -568,6 +569,11 @@ class RadioEngine:
         dev.start(gen)
         self._device = dev
         self._devices_ref = devices
+        if self.on_audio_started is not None:
+            try:
+                self.on_audio_started()
+            except Exception as exc:
+                self.log("خطأ بعد بدء الصوت: %s" % exc)
         name = self.station.get("name") or "محطة"
         self.on_status("يعمل: %s" % name)
         self.log("بدأ التشغيل: %s (%s)" % (name, self.station.get("url_resolved")))
