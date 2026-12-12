@@ -48,31 +48,31 @@ jobs:
           Get-PnpDevice -Class AudioEndpoint | Format-Table -AutoSize Status, FriendlyName
           Get-Service Audiosrv | Format-Table -AutoSize Status, Name
 
-      # الخرج كله يُكتب في سجل، وآخره يُنسخ في ملخّص التشغيل، فيُقرأ الفشل
-      # من صفحة التشغيل مباشرة. بايثون هنا يُشغَّل من bash لأن التوجيه في
-      # PowerShell أسقط السجل مرة فظهر الملخّص بعنوان بلا سطور.
+      # الفشل يجب أن يُقرأ من صفحة التشغيل بلا بحث في سجل مطوي.
+      # التوجيه عبر cmd لا عبر PowerShell: تحويل stderr إلى stdout في PowerShell
+      # مع ErrorActionPreference=stop يقطع الخطوة قبل كتابة أي سطر.
       - name: Run the Windows checks
         id: checks
         continue-on-error: true
-        shell: bash
+        shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
           PYTHONIOENCODING: utf-8
         run: |
-          set +e
-          python win_check.py > win-check.log 2>&1
-          code=$?
-          {
-            echo "### نتيجة فحص ويندوز"
-            echo ""
-            echo '```'
-            tail -n 150 win-check.log 2>/dev/null || echo "لا ملف سجل"
-            echo '```'
-            echo ""
-            echo "exit code: $code"
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "--- سجل الفحص (آخر 150 سطراً) ---"
-          tail -n 150 win-check.log || true
+          $ErrorActionPreference = 'Continue'
+          cmd /c "python win_check.py > win-check.log 2>&1"
+          $code = $LASTEXITCODE
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### نتيجة فحص ويندوز"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "exit code: $code"
+          if (Test-Path win-check.log) {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```'
+            Get-Content win-check.log -Tail 150 -ErrorAction SilentlyContinue |
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```'
+          } else {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "لا ملف سجل"
+          }
+          if (Test-Path win-check.log) { Get-Content win-check.log -Tail 150 }
           exit $code
 
       - name: Upload check report
