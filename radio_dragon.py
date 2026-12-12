@@ -919,6 +919,19 @@ class DeviceVolumeDialog(QDialog):
 class RadioWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        # كل خاصية تُقرأ من معاودة تُهيَّأ هنا أولاً، قبل بناء أي شيء يمكن أن
+        # يُطلق إشارة أو يقرأها. عطل «_volume_attempt غير موجود» جاء من قراءة
+        # خاصية تُكتب في مسار آخر فقط.
+        self._volume_attempt = 0
+        self._last_logged_status = ""
+        self._toggle_state = ""
+        self._notified_title = ""
+        self._volume_warned = False
+        self._volume_problem = ""
+        self._last_volume_error = ""
+        self._last_title_announce = 0.0
+        self.tray = None
+        self.log_lines = []
         self.cfg = load_config()
         self.bridge = Bridge()
         self.speaker = Speaker()
@@ -939,15 +952,11 @@ class RadioWindow(QMainWindow):
         self.device_volume = devicevolume_mod.DeviceVolume(log=lambda m: self._engine_log(m))
         # خيط الضبط: لا COM على خيط الواجهة مع كل حركة منزلق.
         self.volume_setter = VolumeSetter(self.bridge, lambda m: self._engine_log(m))
-        self._volume_warned = False
         # سبب عطل الصوت كما يظهر في سطر الحالة. يبقى معروضاً حتى يزول العطل،
         # فالعطل الذي لا يُرى يُقرأ كبرنامج لا يستجيب.
-        self._volume_problem = ""
-        self._last_volume_error = ""
         self.history = dict(self.cfg.get("history") or {})
         self.station_played = []
         self.announce_titles = bool(self.cfg.get("announce_titles", True))
-        self._last_title_announce = 0.0
 
         self.setWindowTitle("%s %s" % (APP_NAME, APP_VERSION))
         self.setLayoutDirection(Qt.RightToLeft)
@@ -1035,6 +1044,9 @@ class RadioWindow(QMainWindow):
         self.engine.prebuffer = int(self.cfg.get("prebuffer") or 8)
         self.engine.device_name = self.cfg.get("device") or ""
 
+        # الأوامر تُبنى قبل ربط الإشارات: أي إشارة تصل أثناء البناء تجد كل
+        # الخصائص موجودة. ربطها قبل البناء كان يترك نافذة مفتوحة لعطل كهذا.
+        self._build_actions()
         self.bridge.status.connect(self._on_status)
         self.bridge.now_playing.connect(self._on_now_playing)
         self.bridge.stats.connect(self._on_stats)
@@ -1053,8 +1065,6 @@ class RadioWindow(QMainWindow):
         self.bridge.volume_result.connect(self._on_volume_result)
         self.bridge.volume_ready.connect(self._on_volume_ready)
 
-        self.log_lines = []
-        self._build_actions()
         self.list.playRequested.connect(self.play_selected)
         self.list.itemActivated.connect(lambda _item: self.play_selected())
 
@@ -1550,7 +1560,7 @@ class RadioWindow(QMainWindow):
             # كان يُسجَّل «تعذر ضبط الصوت» ويُنطق كعطل، وهو ليس عطلاً.
             self._volume_idle_hint()
             return
-        if getattr(self, "_volume_attempt", 0) < 3:
+        if self._volume_attempt < 3:
             # الجلسة قد تتأخر لحظة بعد بدء البث: نعيد المحاولة على الخيط المستقل.
             self._volume_attempt = self._volume_attempt + 1
             attempt = self._volume_attempt
