@@ -400,14 +400,23 @@ class VolumeSetter(threading.Thread):
         self._halt = True
         self._wake.set()
 
+    def _emit(self, signal, *args):
+        """إشارة من خيط الضبط قد تصل بعد إغلاق النافذة: جسم Qt يكون محذوفاً."""
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            pass
+
     def run(self):
         try:
             self.control = volume_mod.VolumeControl(log=self.log)
         except Exception as exc:
             self.log("تعذر إنشاء التحكم بالصوت على خيط الضبط: %s" % exc)
-            self.bridge.volume_ready.emit(False, "", "تعذر إنشاء التحكم بالصوت: %s" % exc)
+            self._emit(self.bridge.volume_ready, False, "",
+                       "تعذر إنشاء التحكم بالصوت: %s" % exc)
             return
-        self.bridge.volume_ready.emit(
+        self._emit(
+            self.bridge.volume_ready,
             bool(getattr(self.control, "import_ok", False)),
             getattr(self.control, "pycaw_version", "") or "",
             getattr(self.control, "reason", "") or "",
@@ -424,7 +433,8 @@ class VolumeSetter(threading.Thread):
                 continue
             self.control.verify_again = False
             ok = self.control.set(level)
-            self.bridge.volume_result.emit(
+            self._emit(
+                self.bridge.volume_result,
                 bool(ok),
                 int(self.control.session_level if self.control.session_level is not None else -1),
                 getattr(self.control, "reason", "") or "",
