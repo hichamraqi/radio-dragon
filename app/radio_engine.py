@@ -38,6 +38,8 @@ PREBUFFER_MIN = 5.0
 PREBUFFER_MAX = 60.0
 # إن لم يصل شيء إطلاقاً بعد هذا، فالمحطة لا ترسل: خطأ صريح بدل انتظار أبدي.
 PREBUFFER_GIVE_UP = 180.0
+# بعد هذا العدد من الإخفاقات المتتالية على الرابط نفسه، نجرّب رابطاً آخر للمحطة.
+MIRROR_AFTER = 3
 
 
 class StreamClosed(Exception):
@@ -324,11 +326,101 @@ def align_frame(data, codec):
     return data
 
 
+
+# ---------------- الجودة والروابط البديلة ----------------
+# المحطة الواحدة قد تكون في الدليل بعدة نسخ: 128 و64 و32 كيلوبت، ولكل نسخة رابط.
+# الجودة التي يختارها المستخدم تعني: شغّل النسخة المطابقة إن وُجدت، وإلا أقرب نسخة
+# أقل منها. ولا نخفض ولا نرفع بلا إخبار: كل تغيير عن النسخة المختارة يُعلن.
+
+
+def station_bitrate(station):
+    try:
+        return int((station or {}).get("bitrate") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def station_group_key(station):
+    """مفتاح يجمع نسخ المحطة نفسها: الاسم بلا سرعة، والدولة."""
+    name = ((station or {}).get("name") or "").strip().lower()
+    name = re.sub(r"\b\d{2,3}\s*(k|kbps|kb/s|kbit)\b", " ", name)
+    name = re.sub(r"[\s\-_.]+", " ", name).strip()
+    return (name, ((station or {}).get("countrycode") or "").upper())
+
+
+def _pick_best(items):
+    def key(s):
+        codec = (s.get("codec") or "").lower()
+        return (0 if codec == "mp3" else 1,
+                0 if s.get("url_resolved") else 1,
+                -int(s.get("votes") or 0))
+    return sorted(items, key=key)[0]
+
+
+def pick_quality(station, stations, quality):
+    """(المحطة المختارة, ملاحظة عربية قصيرة). صفر يعني تلقائي: لا تغيير."""
+    if not station:
+        return station, ""
+    try:
+        want = int(quality or 0)
+    except (TypeError, ValueError):
+        want = 0
+    if want <= 0:
+        return station, ""
+    key = station_group_key(station)
+    same = [s for s in (stations or [])
+            if station_group_key(s) == key and s.get("url_resolved")]
+    mine = station_bitrate(station)
+    if len(same) <= 1:
+        if mine and mine != want:
+            return station, "المحطة تبثّ %d كيلوبت فقط" % mine
+        return station, ""
+    exact = [s for s in same if station_bitrate(s) == want]
+    if exact:
+        chosen = _pick_best(exact)
+        if chosen.get("url_resolved") == station.get("url_resolved"):
+            return station, ""
+        return chosen, "جودة %d كيلوبت" % want
+    below = [s for s in same if 0 < station_bitrate(s) < want]
+    if below:
+        top = max(station_bitrate(s) for s in below)
+        chosen = _pick_best([s for s in below if station_bitrate(s) == top])
+        return chosen, "أقرب جودة متاحة %d كيلوبت" % top
+    if mine and mine != want:
+        return station, "المحطة تبثّ %d كيلوبت فقط" % mine
+    return station, ""
+
+
+def alternate_urls(station, stations, limit=3):
+    """روابط بديلة للمحطة نفسها، الأقرب سرعةً أولاً، بلا تكرار."""
+    if not station:
+        return []
+    key = station_group_key(station)
+    base = station.get("url_resolved") or ""
+    base_br = station_bitrate(station)
+    seen = set([base])
+    out = []
+    for s in stations or []:
+        if station_group_key(s) != key:
+            continue
+        url = s.get("url_resolved") or ""
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        out.append((abs(station_bitrate(s) - base_br), url))
+    out.sort()
+    return [u for _, u in out[:limit]]
+
+
 class StreamReader(threading.Thread):
     """اتصال واحد، يعيد فتحه عند الانقطاع، ويكتب الصوت في المخزن بلا توقف."""
 
-    def __init__(self, url, ring, codec, on_meta, on_state, recorder, on_bytes):
+    def __init__(self, url, ring, codec, on_meta, on_state, recorder, on_bytes,
+                 urls=None):
         super().__init__(daemon=True)
+        self.urls = [url] + [u for u in (urls or []) if u and u != url]
+        self.url_index = 0
+        self.url_fails = 0
         self.url = url
         self.ring = ring
         self.codec = codec
@@ -373,6 +465,7 @@ class StreamReader(threading.Thread):
                 else:
                     self.on_state("متصل")
                 self.attempts = 0
+                self.url_fails = 0
                 self._retry_now.clear()
                 while not self._halt.is_set():
                     data = conn.read_audio(4096)
@@ -394,6 +487,7 @@ class StreamReader(threading.Thread):
                 if self._halt.is_set() or self.ring.closed:
                     break
                 self.attempts += 1
+                self.url_fails += 1
                 lasted = time.time() - (self.connected_at or time.time())
                 if self.attempts == 1:
                     self.on_state("انقطع الاتصال، إعادة المحاولة")
@@ -403,6 +497,14 @@ class StreamReader(threading.Thread):
                 # اتصال يموت فوراً يعني خادماً مزدحماً: ضاعف المهلة.
                 if lasted > 20.0:
                     backoff = 1.0
+                # رابط واحد لا يستجيب: بدّل إلى نسخة أخرى من المحطة قبل أن نستمر
+                # في طرقه إلى ما لا نهاية.
+                if self.url_fails >= MIRROR_AFTER and len(self.urls) > 1:
+                    self.url_index = (self.url_index + 1) % len(self.urls)
+                    self.url = self.urls[self.url_index]
+                    self.url_fails = 0
+                    backoff = 1.0
+                    self.on_state("بديل %d من %d" % (self.url_index + 1, len(self.urls)))
                 wait = min(backoff, 20.0)
                 wait = wait * (0.85 + 0.3 * ((time.time() * 1000) % 100) / 100.0)
                 self.on_state("انقطع الاتصال، محاولة بعد %.0f ث" % wait)
@@ -502,6 +604,9 @@ class RadioEngine:
         self.station = None
         self.reconnects = 0
         self.rebuilds = 0
+        self.mirror_switches = 0
+        self._alternates = []
+        self._station_url = ""
         self.recording_path = None
         self._recorder = None
         self._ring = None
@@ -575,7 +680,13 @@ class RadioEngine:
             kbps = 128
         return kbps * 1000 // 8
 
-    def play(self, station):
+    def play(self, station, alternates=None):
+        """يبدأ محطة. alternates روابط بديلة تُجرَّب إذا فشل الرابط الأول."""
+        url = (station or {}).get("url_resolved") or ""
+        if alternates is None:
+            alternates = self._alternates if url == self._station_url else []
+        self._alternates = [u for u in alternates if u]
+        self._station_url = url
         self._t_press = time.perf_counter()
         self._request_stop(announce=False)
         self.station = station
@@ -619,6 +730,7 @@ class RadioEngine:
             on_state=self._on_reader_state,
             recorder=self._recorder,
             on_bytes=self._count_bytes,
+            urls=self._alternates,
         )
         self._reader.start()
 
@@ -629,6 +741,9 @@ class RadioEngine:
             self._acc_start = 0.0
             self.reconnects += 1
             self.on_status("عاد الاتصال بالمحطة (%d)" % self.reconnects)
+        elif text.startswith("بديل"):
+            self.mirror_switches += 1
+            self.on_status("أجرّب رابطاً بديلاً للمحطة (%s)" % text.split(" ", 1)[-1])
         elif text.startswith("انقطع"):
             self.on_status("انقطع البث، جاري إعادة الاتصال…")
         else:
