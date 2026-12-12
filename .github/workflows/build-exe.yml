@@ -44,7 +44,7 @@ jobs:
         run: |
           $found = $false
           $lines = New-Object System.Collections.Generic.List[string]
-          Get-ChildItem -Path . -Recurse -File -Include *crash*.log,radio.log,app.log -ErrorAction SilentlyContinue |
+          Get-ChildItem -Path . -Recurse -File -Include *crash*.log,faulthandler.log,radio.log,app.log -ErrorAction SilentlyContinue |
             ForEach-Object {
               $found = $true
               $lines.Add("===== " + $_.FullName + " =====")
