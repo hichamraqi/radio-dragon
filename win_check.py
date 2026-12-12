@@ -1655,6 +1655,133 @@ def device_levels_tests():
     app.processEvents()
 
 
+# ---------------------------------------------------------------- المخزن والتكيّف
+
+def buffer_tests():
+    head("المخزن: هدف يتعلّم من الشبكة، أول صوت محسوب، وإعادة اتصال بتراجع")
+    import radio_engine as engine_mod
+
+    # 1) السياسة: تكبر عند النفاد، وتصغر عند الاستقرار، وبين حدّين
+    policy = engine_mod.BufferPolicy(5.0)
+    (ok if policy.target == 5.0 else fail)("الهدف يبدأ من قيمة الإعداد", "%.1f" % policy.target)
+    policy.on_underrun()
+    (ok if policy.target > 5.0 else fail)("نفاد واحد يكبّر الهدف", "%.1f" % policy.target)
+    for _ in range(20):
+        policy.on_underrun()
+    (ok if policy.target <= engine_mod.BufferPolicy.MAX else fail)(
+        "الهدف لا يتجاوز الحد الأقصى", "%.1f" % policy.target)
+    policy = engine_mod.BufferPolicy(20.0)
+    policy.healthy_since = time.time() - (engine_mod.BufferPolicy.HEALTHY_SECONDS + 1)
+    (ok if policy.on_healthy() and policy.target < 20.0 else fail)(
+        "استقرار طويل يصغّر الهدف", "%.1f" % policy.target)
+    for _ in range(40):
+        policy.healthy_since = time.time() - (engine_mod.BufferPolicy.HEALTHY_SECONDS + 1)
+        policy.on_healthy()
+    (ok if policy.target >= engine_mod.BufferPolicy.MIN else fail)(
+        "الهدف لا ينزل تحت الحد الأدنى", "%.1f" % policy.target)
+
+    # 2) أول صوت: لا يبدأ قبل الهدف، ولا يصمت أكثر من المهلة على رابط بطيء
+    class GrowingRing:
+        closed = False
+
+        def __init__(self, rate):
+            self.rate = rate
+            self.started = time.time()
+
+        def size(self):
+            return int(self.rate * (time.time() - self.started))
+
+        def push(self, chunk):
+            pass
+
+        def close(self):
+            pass
+
+        def read(self, n, timeout=None):
+            return b"\x00" * n
+
+    def make_engine():
+        engine = engine_mod.RadioEngine(
+            log=lambda m: None, on_status=lambda t: None,
+            on_now_playing=lambda t: None, on_stats=lambda *a: None)
+        engine.station = {"bitrate": 128, "name": "فحص", "url_resolved": "http://x/y.mp3"}
+        engine._bytes_per_second = lambda: 1000
+        return engine
+
+    engine = make_engine()
+    engine.policy.target = 6.0
+    engine._ring = GrowingRing(2000)  # ثانيتان لكل ثانية: يحتاج 3 ثوان
+    t0 = time.time()
+    started = engine._wait_prebuffer()
+    waited = time.time() - t0
+    (ok if started and 2.0 <= waited <= 5.0 else fail)(
+        "لا يبدأ قبل امتلاء الهدف", "%.2f ث" % waited)
+
+    old_min, old_deadline = engine_mod.FIRST_SOUND_MINIMUM, engine_mod.FIRST_SOUND_DEADLINE
+    engine_mod.FIRST_SOUND_MINIMUM, engine_mod.FIRST_SOUND_DEADLINE = 0.2, 0.5
+    try:
+        engine = make_engine()
+        engine.policy.target = 30.0
+        engine._ring = GrowingRing(400)  # رابط بطيء: لا يصل الهدف
+        t0 = time.time()
+        started = engine._wait_prebuffer()
+        waited = time.time() - t0
+        (ok if started and waited < 2.0 else fail)(
+            "رابط بطيء: يبدأ عند مهلة أول صوت", "%.2f ث" % waited)
+    finally:
+        engine_mod.FIRST_SOUND_MINIMUM, engine_mod.FIRST_SOUND_DEADLINE = old_min, old_deadline
+
+    # 3) حساب المخزن: مشفّر + مفكوك
+    engine = make_engine()
+    engine._ring = GrowingRing(1000)
+    engine._ring.started = time.time() - 3.0
+    engine._fifo = type("F", (), {"level": lambda self: 44100 * 4 * 2})()
+    fill = engine._fill_seconds()
+    (ok if 4.5 <= fill <= 5.5 else fail)("المخزن يجمع المشفّر والمفكوك", "%.1f ث" % fill)
+
+    # 4) إعادة الاتصال: تراجع لا كل نصف ثانية
+    calls = []
+
+    class Flaky:
+        def __init__(self, url, meta_cb=None, **kw):
+            calls.append(time.time())
+            raise IOError("خادم مزدحم")
+
+    original = engine_mod.IcyConnection
+    engine_mod.IcyConnection = Flaky
+    try:
+        reader = engine_mod.StreamReader(
+            "http://x/y.mp3", GrowingRing(0), "mp3", on_meta=lambda t: None,
+            on_state=lambda t: None, recorder=None, on_bytes=lambda n: None)
+        reader.start()
+        time.sleep(4.5)
+        reader.stop()
+        reader.join(3.0)
+    finally:
+        engine_mod.IcyConnection = original
+    gaps = [round(b - a, 2) for a, b in zip(calls, calls[1:])]
+    # الأولى ثانية كاملة (لا نصف ثانية)، ثم تتضاعف: 1، 1، 2، 4
+    (ok if len(gaps) >= 3 and gaps[0] >= 0.7 and max(gaps) >= 1.8 else fail)(
+        "إعادة الاتصال تتراجع", "الفجوات: %s" % gaps)
+    (ok if len(calls) <= 4 else fail)("لا محاولات كثيرة في خمس ثوان", "%d" % len(calls))
+
+    # 5) الإحصاءات: السرعة والمخزن والهدف والحالة
+    seen = []
+    engine = engine_mod.RadioEngine(
+        log=lambda m: None, on_status=lambda t: None,
+        on_now_playing=lambda t: None, on_stats=lambda *a: seen.append(a))
+    engine.station = {"bitrate": 128, "name": "فحص", "url_resolved": "http://x/y.mp3"}
+    engine._ring = GrowingRing(0)
+    engine._fifo = type("F", (), {"level": lambda self: 0})()
+    engine.policy.target = 8.0
+    engine._acc_start = time.time() - 2.0
+    engine._acc_bytes = 32000
+    engine._rate_reports = 5
+    engine._count_bytes(0)
+    (ok if seen and len(seen[-1]) == 4 and seen[-1][3] == "نفاد" else fail)(
+        "الإحصاءات تحمل السرعة والمخزن والهدف والحالة", str(seen[-1]) if seen else "لا شيء")
+
+
 # ---------------------------------------------------------------- الإقلاع
 
 def startup_tests():
@@ -2133,6 +2260,7 @@ def _run_all():
         startup_tests()
         notify_record_tests()
         device_levels_tests()
+        buffer_tests()
         perf_tests()
     except Exception:
         fail("فحص الواجهة", traceback.format_exc(limit=3))
