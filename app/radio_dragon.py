@@ -1089,7 +1089,13 @@ class RadioWindow(QMainWindow):
                 kbps, buf, target, state),
             on_audio_started=lambda: self.bridge.audio_started.emit(),
         )
-        self.engine.prebuffer = int(self.cfg.get("prebuffer") or 8)
+        # القرار الجديد ثلاثون ثانية. إعداد قديم محفوظ من واجهة سابقة (3..30)
+        # لا يُستعمل إلا إذا اختاره هو بنفسه بعد هذا الإصدار.
+        if self.cfg.get("prebuffer_chosen"):
+            self.engine.prebuffer = int(self.cfg.get("prebuffer") or 30)
+        else:
+            self.engine.prebuffer = 30
+            self.cfg["prebuffer"] = 30
         self.engine.device_name = self.cfg.get("device") or ""
 
         # الأوامر تُبنى قبل ربط الإشارات: أي إشارة تصل أثناء البناء تجد كل
@@ -2000,17 +2006,34 @@ class RadioWindow(QMainWindow):
                 self.reconnect()
 
     def choose_prebuffer(self):
+        """مدة التخزين قبل أول صوت: من 5 إلى 60 ثانية، وتُحفظ فوراً.
+
+        المقايضة: كل ثانية زيادة تعني انتظاراً أطول قبل أن تسمع، ومقاومة أكبر
+        للتقطيع.
+        """
         value, ok = QInputDialog.getInt(
-            self, "المخزن المؤقت",
-            "ثواني التخزين قبل التشغيل (من 3 إلى 30).\nكلما زادت قلّ التقطيع وزاد تأخر البدء:",
-            int(self.engine.prebuffer), 3, 30, 1,
+            self, "مدة التخزين قبل التشغيل",
+            "كم ثانية يجمعها البرنامج قبل أن يُسمع الصوت؟ (من 5 إلى 60)\n\n"
+            "كل ثانية زيادة = انتظار أطول قبل الصوت، وتقطيع أقل.\n"
+            "خمس ثوان تبدأ فوراً وتتقطع على الشبكة الضعيفة، وستون ثانية تتحمل انقطاعاً طويلاً "
+            "لكن الانتقال بين المحطات يصير بطيئاً.\n"
+            "القيمة محفوظة، وتُطبَّق على المحطة القادمة:",
+            int(self.engine.prebuffer), 5, 60, 5,
         )
-        if ok:
-            self.engine.prebuffer = int(value)
-            self.cfg["prebuffer"] = int(value)
-            save_config(self.cfg)
-            self._set_status("المخزن المؤقت: %d ثانية" % value)
-            self.bridge.announce.emit("المخزن المؤقت %d ثانية" % value)
+        if not ok:
+            return
+        value = int(value)
+        self.engine.prebuffer = value
+        self.cfg["prebuffer"] = value
+        self.cfg["prebuffer_chosen"] = True
+        save_config(self.cfg)
+        self._engine_log("مدة التخزين قبل التشغيل: %d ثانية" % value)
+        self._set_status("التخزين قبل التشغيل: %d ثانية" % value)
+        if self.engine.playing():
+            self.bridge.announce.emit(
+                "التخزين قبل التشغيل %d ثانية. تُطبَّق على المحطة القادمة." % value)
+        else:
+            self.bridge.announce.emit("التخزين قبل التشغيل %d ثانية" % value)
 
     def filter_stations(self):
         text, ok = QInputDialog.getText(self, "تصفية", "اكتب جزءاً من اسم المحطة (اتركه فارغاً للكل):")
