@@ -2074,6 +2074,9 @@ def _print_summary(path, started, code):
     for line in HIGHLIGHTS[-12:]:
         lines.append(line)
     if FAILURES:
+        # أسماء الفشل تُعاد هنا صريحة، فسجل CI لا يُظهر إلا آخر الأسطر.
+        for name in FAILURES:
+            lines.append("FAIL  %s" % name)
         lines.append("النتيجة: فشل %d" % len(FAILURES))
     else:
         lines.append("النتيجة: لا فشل%s" % (" (تخطٍّ: %d)" % len(SKIPS) if SKIPS else ""))
