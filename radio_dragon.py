@@ -10,7 +10,6 @@ import json
 import logging
 import logging.handlers
 import os
-import platform
 import re
 import sys
 import threading
@@ -46,17 +45,15 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-import appinfo
 import countries_ar
 import devicevolume as devicevolume_mod
 import radio_engine
 import volume as volume_mod
-import updater
 
-APP_NAME = appinfo.APP_NAME
-APP_ID = appinfo.APP_ID
-USER_AGENT = appinfo.USER_AGENT
-APP_VERSION = appinfo.APP_VERSION
+APP_NAME = "راديو التنين"
+APP_ID = "RadioDragon"
+APP_VERSION = "1.0"
+USER_AGENT = "RadioDragon/1.0"
 MIRRORS = [
     "https://de1.api.radio-browser.info",
     "https://at1.api.radio-browser.info",
@@ -142,49 +139,6 @@ def setup_logging():
 
 def log(message):
     logging.info(message)
-
-
-def log_environment():
-    """يسجّل معلومات الجهاز والتشغيل، فتكفي قراءة السجل لتشخيص عطل من بعيد."""
-    log("---- بدء تشغيل %s %s ----" % (APP_ID, APP_VERSION))
-    for label, value in (
-        ("frozen", getattr(sys, "frozen", False)),
-        ("exe", sys.executable),
-        ("argv", sys.argv),
-        ("windows", platform.platform()),
-        ("python", sys.version.replace("\n", " ")),
-        ("appcode", updater.appcode_dir()),
-        ("base_version", updater.base_version()),
-    ):
-        try:
-            log("%s=%s" % (label, value))
-        except Exception:
-            pass
-    try:
-        from PyQt5.QtCore import PYQT_VERSION_STR, QT_VERSION_STR
-
-        log("qt=%s pyqt=%s" % (QT_VERSION_STR, PYQT_VERSION_STR))
-    except Exception as exc:
-        log("تعذر قراءة إصدار Qt: %s" % exc)
-    try:
-        import ctypes
-
-        for dll in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
-            try:
-                ctypes.WinDLL(dll)
-                log("dll %s: ok" % dll)
-            except Exception as exc:
-                log("dll %s: FAILED (%s)" % (dll, exc))
-    except Exception:
-        pass
-    try:
-        from PyQt5.QtCore import QLibraryInfo
-
-        plugins = QLibraryInfo.location(QLibraryInfo.PluginsPath)
-        log("qt_plugins=%s" % plugins)
-        log("qwindows=%s" % os.path.exists(os.path.join(plugins, "platforms", "qwindows.dll")))
-    except Exception as exc:
-        log("تعذر قراءة مجلد ملحقات Qt: %s" % exc)
 
 
 def load_config():
@@ -981,7 +935,7 @@ class RadioWindow(QMainWindow):
         self.announce_titles = bool(self.cfg.get("announce_titles", True))
         self._last_title_announce = 0.0
 
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle("%s %s" % (APP_NAME, APP_VERSION))
         self.setLayoutDirection(Qt.RightToLeft)
         self.resize(660, 460)
 
@@ -1515,7 +1469,7 @@ class RadioWindow(QMainWindow):
         t0 = time.perf_counter()
         self.engine.stop()
         self._set_toggle("idle")
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle("%s %s" % (APP_NAME, APP_VERSION))
         self.bridge.announce.emit("تم الإيقاف")
         self._engine_log(
             "زر الإيقاف: عاد بعد %.0f مللي" % ((time.perf_counter() - t0) * 1000)
@@ -2112,7 +2066,8 @@ class RadioWindow(QMainWindow):
 
     def show_help(self):
         text = (
-            "كيف تستخدم راديو التنين\n\n"
+            "راديو التنين، الإصدار %s\n\n" % APP_VERSION
+            + "كيف تستخدم راديو التنين\n\n"
             "1. أول ما يفتح البرنامج، اختر الدولة من قائمة السياق: اضغط مفتاح القائمة أو Shift+F10، "
             "ثم اختر «اختيار الدولة»، اكتب اسم الدولة ثم Enter.\n"
             "2. تحرّك في قائمة المحطات بالأسهم، واضغط Enter لتشغيل المحطة التي تريدها.\n"
@@ -2270,7 +2225,6 @@ def install_thread_excepthook():
 
 def main():
     setup_logging()
-    log_environment()
     install_qt_message_filter()
     install_thread_excepthook()
     import atexit
@@ -2278,7 +2232,6 @@ def main():
     atexit.register(lambda: log("انتهى البرنامج (خروج عادي)"))
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
-    app.setApplicationVersion(APP_VERSION)
     app.setLayoutDirection(Qt.RightToLeft)
     font = QFont("Segoe UI", 11)
     app.setFont(font)
@@ -2293,15 +2246,6 @@ def main():
             pass
 
     sys.excepthook = hook
-    # في الـ exe وحده: سجل الأعطال بجانب الملف، كما كان قبل هذا التغيير.
-    # (يُركَّب بعد hook لأن crashlog يضع معالجه بنفسه.)
-    if getattr(sys, "frozen", False):
-        try:
-            import crashlog
-
-            crashlog.install()
-        except Exception:
-            pass
     try:
         window = RadioWindow()
     except BaseException:
@@ -2322,6 +2266,7 @@ def main():
     window.show()
     # مرجع صريح: نافذة بلا مرجع قد تُجمع فيخرج البرنامج بلا رسالة.
     app.window = window
+    log("الإصدار: %s" % APP_VERSION)
     log("النافذة ظاهرة، بدأت حلقة الأحداث")
     sys.exit(app.exec_())
 
