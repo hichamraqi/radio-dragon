@@ -664,13 +664,15 @@ def ui_tests():
             self.device_name = ""
             self.reconnects = 0
             self.rebuilds = 0
+            self.alternates = []
             self.playing_flag = False
 
         def playing(self):
             return self.playing_flag
 
-        def play(self, station):
+        def play(self, station, alternates=None):
             self.station = station
+            self.alternates = list(alternates or [])
             self.playing_flag = True
 
         def stop(self):
@@ -767,6 +769,34 @@ def ui_tests():
         ok("الزر يعود فوراً عند الإيقاف", "%.0f مللي" % took_ms)
     else:
         fail("الزر يعود فوراً عند الإيقاف", "%.0f مللي، النص: %s" % (took_ms, window.btn_toggle.text()))
+
+    # الجودة: اختيار المستخدم يحدد نسخة المحطة، والروابط البديلة تصل للمحرك
+    window.cfg["quality"] = 64
+    window.stations = [
+        {"name": "Radio Dragon 128k", "url_resolved": "http://q/128", "bitrate": 128,
+         "codec": "mp3", "countrycode": "MA"},
+        {"name": "Radio Dragon 64k", "url_resolved": "http://q/64", "bitrate": 64,
+         "codec": "mp3", "countrycode": "MA"},
+        {"name": "Radio Dragon 32k", "url_resolved": "http://q/32", "bitrate": 32,
+         "codec": "mp3", "countrycode": "MA"},
+    ]
+    window.list.clear()
+    for item_station in window.stations:
+        window.list.addItem(window._item_for(item_station))
+    window.list.setCurrentRow(0)
+    window.play_selected()
+    picked = getattr(window.engine, "station", {}) or {}
+    if picked.get("url_resolved") == "http://q/64":
+        ok("الجودة المختارة تحدد نسخة المحطة", picked.get("url_resolved"))
+    else:
+        fail("الجودة المختارة تحدد نسخة المحطة", str(picked.get("url_resolved")))
+    alts = getattr(window.engine, "alternates", [])
+    if alts and "http://q/128" in alts and "http://q/64" not in alts:
+        ok("الروابط البديلة تصل للمحرك", str(alts))
+    else:
+        fail("الروابط البديلة تصل للمحرك", str(alts))
+    window.cfg["quality"] = 0
+    window.toggle_playback()
 
     window.volume_slider.setValue(45)
     label = window.volume_label.text()
@@ -1454,8 +1484,9 @@ def notify_record_tests():
             self.recording_flag = False
             return self.stop_path
 
-        def play(self, station):
+        def play(self, station, alternates=None):
             self.station = station
+            self.alternates = list(alternates or [])
 
         def stop(self):
             self.playing_flag = False
