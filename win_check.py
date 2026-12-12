@@ -738,6 +738,21 @@ def ui_tests():
         def stop(self):
             self.stopped = True
 
+    # إشارة من خيط بعد حذف الجسر: كانت تُسقط الخيط بـ RuntimeError في سجل
+    # تشغيل ويندوز (wrapped C/C++ object of type Bridge has been deleted).
+    class DeletedBridge:
+        def __getattr__(self, name):
+            raise RuntimeError("wrapped C/C++ object of type Bridge has been deleted")
+
+    setter = radio_dragon.VolumeSetter(DeletedBridge(), lambda message: None)
+    try:
+        setter._emit("volume_ready", True, "", "")
+        radio_dragon.emit_bridge_safely(DeletedBridge(), "status", "نص")
+        (ok if setter._halt else fail)("إشارة بعد حذف الجسر لا تُسقط الخيط",
+                                       "halt=%s" % setter._halt)
+    except Exception as exc:
+        fail("إشارة بعد حذف الجسر لا تُسقط الخيط", repr(exc))
+
     window.engine = FakeEngine()
     window.volume = FakeVolume()
     window.volume_setter = FakeSetter()
