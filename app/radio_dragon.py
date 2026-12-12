@@ -363,8 +363,31 @@ class Bridge(QObject):
     restart_requested = pyqtSignal()
 
 
+class ReadOnlyTextView(QPlainTextEdit):
+    """نص للقراءة فقط: Tab و Shift+Tab يخرجان منه، ولا يحبسان التركيز داخله."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setReadOnly(True)
+        self.setTabChangesFocus(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Tab, Qt.Key_Backtab):
+            back = (event.key() == Qt.Key_Backtab) or bool(event.modifiers() & Qt.ShiftModifier)
+            self.focusNextPrevChild(not back)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class StationList(QListWidget):
     playRequested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setTabKeyNavigation(False)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
@@ -394,6 +417,7 @@ class PickDialog(QDialog):
         self.list = QListWidget(self)
         self.list.setAccessibleName(title)
         self.list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.list.setTabKeyNavigation(False)
         layout.addWidget(self.list, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
         buttons.button(QDialogButtonBox.Ok).setText("موافق")
@@ -401,6 +425,9 @@ class PickDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self.setTabOrder(self.filter, self.list)
+        self.setTabOrder(self.list, buttons)
+        self.setTabOrder(buttons, self.filter)
         self.filter.textChanged.connect(self._apply)
         self.list.itemActivated.connect(lambda _item: self.accept())
         self._current_key = current_key
@@ -442,6 +469,7 @@ class ListDialog(QDialog):
         self.list = QListWidget(self)
         self.list.setAccessibleName(title)
         self.list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.list.setTabKeyNavigation(False)
         self.list.setAlternatingRowColors(True)
         for text in items:
             self.list.addItem(QListWidgetItem(text))
@@ -453,6 +481,8 @@ class ListDialog(QDialog):
         buttons.rejected.connect(self.reject)
         buttons.accepted.connect(self.accept)
         layout.addWidget(buttons)
+        self.setTabOrder(self.list, buttons)
+        self.setTabOrder(buttons, self.list)
 
 
 class TextViewDialog(QDialog):
@@ -462,17 +492,17 @@ class TextViewDialog(QDialog):
         self.setLayoutDirection(Qt.RightToLeft)
         self.resize(640, 560)
         layout = QVBoxLayout(self)
-        view = QPlainTextEdit(self)
-        view.setReadOnly(True)
+        view = ReadOnlyTextView(self)
         view.setPlainText(text)
         view.setAccessibleName(title)
-        view.setLineWrapMode(QPlainTextEdit.WidgetWidth)
         layout.addWidget(view, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Close, self)
         buttons.button(QDialogButtonBox.Close).setText("إغلاق")
         buttons.rejected.connect(self.reject)
         buttons.accepted.connect(self.accept)
         layout.addWidget(buttons)
+        self.setTabOrder(view, buttons)
+        self.setTabOrder(buttons, view)
         self.view = view
 
 
@@ -512,12 +542,26 @@ class RadioWindow(QMainWindow):
         self.list.setUniformItemSizes(True)
         layout.addWidget(self.list, 1)
 
-        self.status = QPlainTextEdit(central)
-        self.status.setReadOnly(True)
-        self.status.setFocusPolicy(Qt.StrongFocus)
-        self.status.setTabChangesFocus(True)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        self.btn_play = QPushButton("تشغيل", central)
+        self.btn_play.setAccessibleName("تشغيل المحطة المحددة")
+        self.btn_play.setAccessibleDescription(
+            "يشغّل المحطة المحددة في القائمة. نفس عمل مفتاح الإدخال.")
+        self.btn_play.setMinimumHeight(34)
+        self.btn_play.clicked.connect(self.play_selected)
+        self.btn_stop = QPushButton("إيقاف", central)
+        self.btn_stop.setAccessibleName("إيقاف الإذاعة")
+        self.btn_stop.setAccessibleDescription("يوقف التشغيل. نفس عمل حرف S.")
+        self.btn_stop.setMinimumHeight(34)
+        self.btn_stop.clicked.connect(self.stop_playback)
+        buttons.addWidget(self.btn_play)
+        buttons.addWidget(self.btn_stop)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+
+        self.status = ReadOnlyTextView(central)
         self.status.setAccessibleName("الحالة")
-        self.status.setLineWrapMode(QPlainTextEdit.WidgetWidth)
         self.status.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.status.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.status.setFixedHeight(self.fontMetrics().height() * 3 + 14)
@@ -525,7 +569,9 @@ class RadioWindow(QMainWindow):
         layout.addWidget(self.status)
 
         self.setCentralWidget(central)
-        self.setTabOrder(self.list, self.status)
+        self.setTabOrder(self.list, self.btn_play)
+        self.setTabOrder(self.btn_play, self.btn_stop)
+        self.setTabOrder(self.btn_stop, self.status)
         self.setTabOrder(self.status, self.list)
 
         self.engine = radio_engine.RadioEngine(
