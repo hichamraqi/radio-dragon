@@ -146,6 +146,7 @@ def load_config():
         "country": "MA",
         "device": "",
         "prebuffer": 5,
+        "quality": 0,
         "favorites": [],
         "last_station": None,
         "view": "country",
@@ -168,8 +169,11 @@ def save_config(cfg):
         log("تعذر حفظ الإعدادات: %s" % exc)
 
 
-API_TIMEOUT = 12
-API_ATTEMPTS = 2
+# دليل المحطات: مهلة ثماني ثوانٍ ومحاولة واحدة لكل مرآة.
+# المحاولات المتعددة على مرآة متعثرة كانت تضاعف الانتظار بلا فائدة، والقائمة
+# المحفوظة تُعرض فوراً قبل الطلب، فالتأخير لا يُرى.
+API_TIMEOUT = 8
+API_ATTEMPTS = 1
 
 
 def emit_safely(window, signal_name, *args):
@@ -1367,6 +1371,7 @@ class RadioWindow(QMainWindow):
         self.act_fav_toggle = self._action("إضافة المحطة للمفضلة أو إزالتها", self.toggle_favorite, "Ctrl+B")
         self.act_device = self._action("اختيار جهاز الإخراج…", self.choose_device, "Ctrl+O")
         self.act_buffer = self._action("مدة المخزن المؤقت قبل التشغيل…", self.choose_prebuffer, "Ctrl+T")
+        self.act_quality = self._action("جودة الصوت (سرعة البث)…", self.choose_quality, "Ctrl+Shift+Q")
         self.act_info = self._action("معلومات المحطة…", self.show_info, "Ctrl+I")
         self.act_folder = self._action(
             "فتح مجلد التسجيلات في Explorer", self.open_recordings, "Ctrl+J")
@@ -1388,7 +1393,8 @@ class RadioWindow(QMainWindow):
             [self.act_play, self.act_stop, self.act_record, self.act_now,
              self.act_history, self.act_announce],
             [self.act_country, self.act_reload, self.act_filter, self.act_fav_show, self.act_fav_toggle],
-            [self.act_device, self.act_buffer, self.act_vol_up, self.act_vol_down,
+            [self.act_device, self.act_buffer, self.act_quality,
+             self.act_vol_up, self.act_vol_down,
              self.act_vol_diag, self.act_vol_last_error, self.act_device_volume,
              self.act_open_log, self.act_info, self.act_folder],
             [self.act_reconnect, self.act_log, self.act_help, self.act_quit],
@@ -1500,19 +1506,28 @@ class RadioWindow(QMainWindow):
         if not station:
             self.bridge.announce.emit("لا توجد محطة محددة")
             return
+        original = station
+        station, quality_note = radio_engine.pick_quality(
+            station, self.stations, self.cfg.get("quality") or 0)
+        alternates = radio_engine.alternate_urls(station, self.stations)
         t0 = time.perf_counter()
-        self.engine.play(station)
+        self.engine.play(station, alternates)
         self._set_toggle("starting")
-        self.cfg["last_station"] = station
+        self.cfg["last_station"] = original
         self._save_timer.start(800)
         self._set_status("جارٍ التشغيل: %s…" % station["name"])
-        self.bridge.announce.emit("جارٍ التشغيل: %s" % station["name"])
+        self.bridge.announce.emit(
+            "جارٍ التشغيل: %s%s" % (station["name"], (" — " + quality_note) if quality_note else ""))
         self.setWindowTitle("%s — %s" % (APP_NAME, station["name"]))
         self._notified_title = ""
         self._load_station_played(station)
         self._engine_log(
             "الزر: تغيّرت حالته بعد %.0f مللي من الضغط" % ((time.perf_counter() - t0) * 1000)
         )
+        if quality_note:
+            self._engine_log("الجودة: %s (%s)" % (quality_note, station.get("url_resolved", "")))
+        if alternates:
+            self._engine_log("روابط بديلة للمحطة: %d" % len(alternates))
 
     def stop_playback(self):
         t0 = time.perf_counter()
@@ -1966,6 +1981,54 @@ class RadioWindow(QMainWindow):
             if self.engine.playing():
                 self.reconnect()
 
+    QUALITY_OPTIONS = [
+        (0, "تلقائي: أفضل نسخة يجدها الدليل"),
+        (128, "128 كيلوبت: أعلى جودة وأكثر بيانات"),
+        (64, "64 كيلوبت: جودة عالية واستهلاك أقل"),
+        (32, "32 كيلوبت: صوت واضح للكلام واستهلاك قليل"),
+        (16, "16 كيلوبت: أقل استهلاك، وجرس الصوت أضعف"),
+    ]
+
+    def choose_quality(self):
+        """سرعة البث التي يريدها: محفوظة، وتُطبَّق على المحطة القادمة.
+
+        المقايضة بصوت مسموع: كل تخفيض يقلل البيانات والتقطيع، ويضعف نقاء الصوت.
+        ولا نخفض الجودة تلقائياً: الاختيار له، وما يحدث يُعلن.
+        """
+        items = [label for _value, label in self.QUALITY_OPTIONS]
+        current = int(self.cfg.get("quality") or 0)
+        index = 0
+        for i, (value, _label) in enumerate(self.QUALITY_OPTIONS):
+            if value == current:
+                index = i
+                break
+        label, ok = QInputDialog.getItem(
+            self, "جودة الصوت (سرعة البث)",
+            "اختر سرعة البث التي تريدها:\n\n"
+            "السرعة الأعلى: صوت أنقى وبيانات أكثر.\n"
+            "السرعة الأقل: استهلاك أقل للشبكة، وتقطيع أقل على الرابط الضعيف، "
+            "والصوت يبقى مفهوماً للكلام.\n"
+            "إذا لم تكن للمحطة نسخة بهذه السرعة، تُشغَّل بأقرب سرعة أقل منها ويُعلن ذلك.\n"
+            "الاختيار محفوظ ويُطبَّق على المحطة القادمة:",
+            items, index, False)
+        if not ok:
+            return
+        value = 0
+        for candidate, text in self.QUALITY_OPTIONS:
+            if text == label:
+                value = candidate
+                break
+        self.cfg["quality"] = value
+        save_config(self.cfg)
+        name = "تلقائي" if not value else "%d كيلوبت" % value
+        self._engine_log("جودة الصوت المختارة: %s" % name)
+        self._set_status("جودة الصوت: %s" % name)
+        if self.engine.playing():
+            self.bridge.announce.emit(
+                "جودة الصوت %s. تُطبَّق على المحطة القادمة." % name)
+        else:
+            self.bridge.announce.emit("جودة الصوت %s" % name)
+
     def choose_prebuffer(self):
         """مدة التخزين قبل أول صوت: من 5 إلى 60 ثانية، وتُحفظ فوراً.
 
@@ -2063,6 +2126,10 @@ class RadioWindow(QMainWindow):
             "التسجيل: %s" % ("جاري" if self.engine.recording() else "متوقف"),
             "جهاز الإخراج: %s" % (self.engine.device_name or "الافتراضي"),
             "المخزن المؤقت: %d ثانية" % self.engine.prebuffer,
+            "جودة الصوت المختارة: %s" % (
+                "تلقائي" if not int(self.cfg.get("quality") or 0)
+                else "%d كيلوبت" % int(self.cfg.get("quality") or 0)),
+            "مرات تبديل الرابط: %d" % getattr(self.engine, "mirror_switches", 0),
             "مرات إعادة الاتصال: %d" % self.engine.reconnects,
             "مرات إعادة بناء الصوت: %d" % self.engine.rebuilds,
             "استهلاك الشبكة الآن: %d كيلوبت/ث" % self.rate_kbps,
@@ -2149,6 +2216,9 @@ class RadioWindow(QMainWindow):
             "9. الصوت: بعد الزر منزلق «صوت البرنامج». انتقل إليه بزر Tab ثم ارفعه أو اخفضه بالأسهم، وHome وEnd للأقصى والأدنى. ومن أي مكان: Ctrl+Up وCtrl+Down.\n"
             "10. مدة التخزين قبل التشغيل: Ctrl+T، من 5 إلى 60 ثانية، محفوظة. "
             "الزيادة تعني انتظاراً أطول وتقطيعاً أقل.\n"
+            "10ب. جودة الصوت: Ctrl+Shift+Q، تختار 128 أو 64 أو 32 أو 16 كيلوبت أو تلقائي. "
+            "محفوظة، وتُطبَّق على المحطة القادمة. السرعة الأقل تستهلك شبكة أقل وتتقطع أقل، "
+            "وصوت الكلام يبقى مفهوماً.\n"
             "10أ. مستوى الجهاز نفسه (كل ما يُسمع من الجهاز) من زر «مستوى الأجهزة» أو Ctrl+Shift+D.\n"
             "11. إذا لم يعمل الصوت: Ctrl+Shift+V يقول السبب بصوت NVDA ويكتب تشخيصاً كاملاً في %APPDATA%\\RadioDragon\\volume-diag.txt. وإن قال إن مكتبة pycaw غير مثبتة، اكتب في مجلد البرنامج: python -m pip install pycaw ثم أعد التشغيل.\n"
             "12. سجل البرنامج في %APPDATA%\\RadioDragon\\app.log: Ctrl+Shift+L يفتحه في Notepad، وCtrl+Shift+E ينطق آخر خطأ في الصوت.\n"
