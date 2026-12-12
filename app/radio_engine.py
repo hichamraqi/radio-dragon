@@ -60,6 +60,12 @@ class BufferPolicy:
     STEP_UP = 1.6
     STEP_DOWN = 0.85
     HEALTHY_SECONDS = 25.0
+    # التوسيع لا يتكرر مع كل نداء: نفاد واحد يعني خطوة واحدة.
+    # في سجل المستخدم كبّر الهدف ثلاث مرات في 80 مللي ثانية لأن كل نداء كان
+    # يكبّره، والهدف وصل 30 بلا سبب. القاعدة الآن: خطوة واحدة لكل نوبة نفاد،
+    # وبعدها لا توسيع حتى يمتلئ المخزن من جديد ويستقر.
+    GROW_COOLDOWN = 25.0
+    RECOVER_FRACTION = 0.9
 
     def __init__(self, start=5.0):
         try:
@@ -73,18 +79,38 @@ class BufferPolicy:
         self.shrinks = 0
         self.healthy_since = time.time()
         self.last_underrun = 0.0
+        self.last_grow = 0.0
+        self.recovering = False
 
     def on_underrun(self, now=None):
+        """نفاد واحد = خطوة توسيع واحدة على الأكثر.
+
+        النداءات المتكررة أثناء النوبة نفسها تُحسب نفاداً، لكنها لا تكبّر الهدف:
+        إما لأننا ما زلنا نتعافى من التوسيع السابق، أو لأن المدة الدنيا بين
+        خطوتين لم تنقضِ بعد.
+        """
         now = time.time() if now is None else now
         self.underruns += 1
         self.last_underrun = now
         self.healthy_since = now
+        if self.recovering:
+            return False
+        if now - self.last_grow < self.GROW_COOLDOWN:
+            return False
         before = self.target
         self.target = min(self.MAX, max(self.MIN, self.target * self.STEP_UP + 1.0))
         if self.target > before:
             self.grows += 1
+            self.last_grow = now
+            self.recovering = True
             return True
         return False
+
+    def note_fill(self, fill, now=None):
+        """يُبلَّغ بمستوى المخزن كل دورة: التعافي انتهى حين يقترب من الهدف."""
+        if self.recovering and fill >= self.target * self.RECOVER_FRACTION:
+            self.recovering = False
+            self.healthy_since = time.time() if now is None else now
 
     def on_healthy(self, now=None):
         now = time.time() if now is None else now
@@ -412,6 +438,43 @@ def alternate_urls(station, stations, limit=3):
     return [u for _, u in out[:limit]]
 
 
+
+class FillRateWatch:
+    """هل يمتلئ المخزن أسرع من استهلاكه؟ وإلا فالمشكلة في الشبكة، لا في الحجم.
+
+    يقيس ثواني الصوت المكتسبة في كل ثانية وقت حقيقي: واحد يعني لحاق البث،
+    وأقل من واحد يعني أن الصوت يستهلك أسرع مما يصل، فيطول الانتظار.
+    """
+
+    WINDOW = 12.0
+    SLOW = 0.85
+    REPEAT = 90.0
+
+    def __init__(self, now=None):
+        self.started = time.time() if now is None else now
+        self.samples = [(self.started, 0.0)]
+        self.last_note = None
+
+    def feed(self, fill, now=None):
+        now = time.time() if now is None else now
+        self.samples.append((now, float(fill)))
+        self.samples = [(t, f) for t, f in self.samples if now - t <= self.WINDOW]
+        if len(self.samples) < 2:
+            return ""
+        t0, f0 = self.samples[0]
+        span = now - t0
+        if span < self.WINDOW * 0.8:
+            return ""
+        rate = (fill - f0) / span
+        if rate >= self.SLOW:
+            return ""
+        if self.last_note is not None and now - self.last_note < self.REPEAT:
+            return ""
+        self.last_note = now
+        return ("الشبكة أبطأ من البث: المخزن يمتلئ بنسبة %.0f%% من سرعة الصوت، "
+                "فالانتظار يطول. جرّب محطة أخرى أو جودة أقل." % (max(0.0, rate) * 100))
+
+
 class StreamReader(threading.Thread):
     """اتصال واحد، يعيد فتحه عند الانقطاع، ويكتب الصوت في المخزن بلا توقف."""
 
@@ -619,6 +682,9 @@ class RadioEngine:
         self._worker = None
         self._teardown = None
         self._starting = False
+        self._slow_watch = None
+        # رقم الجولة: يمنع مراقباً قديماً من العمل بعد بدء تشغيل جديد.
+        self._epoch = 0
         self._t_press = None
         self._stop_evt = threading.Event()
         self._bytes_window = []
@@ -700,11 +766,13 @@ class RadioEngine:
         self._rate = 0.0
         self._rate_reports = 0
         self._stop_evt.clear()
+        self._epoch += 1
         self._starting = True
         self._worker = threading.Thread(target=self._run, daemon=True)
         self._worker.start()
 
     def _run(self):
+        epoch = self._epoch
         teardown = self._teardown
         if teardown is not None and teardown.is_alive():
             teardown.join(5.0)
@@ -713,7 +781,7 @@ class RadioEngine:
             if not self._wait_prebuffer():
                 return
             self._open_output()
-            self._monitor()
+            self._monitor(epoch)
         except Exception as exc:
             self.log("فشل التشغيل: %s" % exc)
             self.on_status("تعذر تشغيل المحطة: %s" % exc)
@@ -773,8 +841,14 @@ class RadioEngine:
         target = max(PREBUFFER_MIN, min(PREBUFFER_MAX, target))
         started = time.time()
         last_status = 0.0
+        watch = FillRateWatch(now=started)
         while not self._stop_evt.is_set():
             have = (self._ring.size() if self._ring else 0) / float(bps)
+            slow = watch.feed(have)
+            if slow:
+                self.log("تخزين بطيء: %.1f ثانية بعد %.0f ثانية من الانتظار (المطلوب %.0f)"
+                         % (have, time.time() - started, target))
+                self.on_status(slow)
             if have >= target:
                 self.log("اكتمل التخزين: %.1f ثانية قبل التشغيل (المطلوب %.0f)"
                          % (have, target))
@@ -873,8 +947,9 @@ class RadioEngine:
             time.sleep(0.02)
         self._decode_alive = False
 
-    def _monitor(self):
+    def _monitor(self, epoch=None):
         quiet_since = None
+        self._slow_watch = FillRateWatch()
         underrun_logged = False
         last_rebuild = 0.0
         dry_since = None
@@ -882,6 +957,9 @@ class RadioEngine:
         while not self._stop_evt.is_set():
             time.sleep(MONITOR_INTERVAL)
             if self._stop_evt.is_set():
+                return
+            if epoch is not None and epoch != self._epoch:
+                # تشغيل جديد بدأ: هذا المراقب قديم، ولا يحق له تعديل الهدف.
                 return
             if not self._decode_alive:
                 if self._device is None or self._starting:
@@ -896,6 +974,12 @@ class RadioEngine:
                 continue
             fill = self._fill_seconds()
             self._fill = fill
+            self.policy.note_fill(fill)
+            slow = self._slow_watch.feed(fill)
+            if slow:
+                self.log("المخزن ينقص أثناء التشغيل: %.1f ثانية (الهدف %.0f)"
+                         % (fill, self.policy.target))
+                self.on_status(slow)
             connected = bool(self._reader is not None and getattr(self._reader, "connected", False))
             if fill < 1.0 and not connected:
                 # لا بيانات ولا اتصال: لا فائدة من انتظار التراجع الطويل.
