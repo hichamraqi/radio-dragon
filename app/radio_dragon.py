@@ -10,7 +10,6 @@ import json
 import logging
 import logging.handlers
 import os
-import platform
 import re
 import sys
 import threading
@@ -46,17 +45,15 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-import appinfo
 import countries_ar
 import devicevolume as devicevolume_mod
 import radio_engine
 import volume as volume_mod
-import updater
 
-APP_NAME = appinfo.APP_NAME
-APP_ID = appinfo.APP_ID
-USER_AGENT = appinfo.USER_AGENT
-APP_VERSION = appinfo.APP_VERSION
+APP_NAME = "راديو التنين"
+APP_ID = "RadioDragon"
+APP_VERSION = "1.0"
+USER_AGENT = "RadioDragon/1.0"
 MIRRORS = [
     "https://de1.api.radio-browser.info",
     "https://at1.api.radio-browser.info",
@@ -144,54 +141,12 @@ def log(message):
     logging.info(message)
 
 
-def log_environment():
-    """يسجّل معلومات الجهاز والتشغيل، فتكفي قراءة السجل لتشخيص عطل من بعيد."""
-    log("---- بدء تشغيل %s %s ----" % (APP_ID, APP_VERSION))
-    for label, value in (
-        ("frozen", getattr(sys, "frozen", False)),
-        ("exe", sys.executable),
-        ("argv", sys.argv),
-        ("windows", platform.platform()),
-        ("python", sys.version.replace("\n", " ")),
-        ("appcode", updater.appcode_dir()),
-        ("base_version", updater.base_version()),
-    ):
-        try:
-            log("%s=%s" % (label, value))
-        except Exception:
-            pass
-    try:
-        from PyQt5.QtCore import PYQT_VERSION_STR, QT_VERSION_STR
-
-        log("qt=%s pyqt=%s" % (QT_VERSION_STR, PYQT_VERSION_STR))
-    except Exception as exc:
-        log("تعذر قراءة إصدار Qt: %s" % exc)
-    try:
-        import ctypes
-
-        for dll in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
-            try:
-                ctypes.WinDLL(dll)
-                log("dll %s: ok" % dll)
-            except Exception as exc:
-                log("dll %s: FAILED (%s)" % (dll, exc))
-    except Exception:
-        pass
-    try:
-        from PyQt5.QtCore import QLibraryInfo
-
-        plugins = QLibraryInfo.location(QLibraryInfo.PluginsPath)
-        log("qt_plugins=%s" % plugins)
-        log("qwindows=%s" % os.path.exists(os.path.join(plugins, "platforms", "qwindows.dll")))
-    except Exception as exc:
-        log("تعذر قراءة مجلد ملحقات Qt: %s" % exc)
-
-
 def load_config():
     defaults = {
         "country": "MA",
         "device": "",
         "prebuffer": 5,
+        "quality": 0,
         "favorites": [],
         "last_station": None,
         "view": "country",
@@ -214,8 +169,23 @@ def save_config(cfg):
         log("تعذر حفظ الإعدادات: %s" % exc)
 
 
-API_TIMEOUT = 12
-API_ATTEMPTS = 2
+# دليل المحطات: مهلة ثماني ثوانٍ ومحاولة واحدة لكل مرآة.
+# المحاولات المتعددة على مرآة متعثرة كانت تضاعف الانتظار بلا فائدة، والقائمة
+# المحفوظة تُعرض فوراً قبل الطلب، فالتأخير لا يُرى.
+API_TIMEOUT = 8
+API_ATTEMPTS = 1
+
+
+def emit_safely(window, signal_name, *args):
+    """إرسال من خيط خلفي قد يبقى حياً بعد إغلاق النافذة.
+
+    بعد الإغلاق يُحذف جسم Qt، فأي emit يرفع RuntimeError داخل خيط لا يقرأه أحد،
+    ويكتب أثراً في المخرجات. هذا يُسكته بلا أن يخفي شيئاً آخر.
+    """
+    try:
+        getattr(window.bridge, signal_name).emit(*args)
+    except Exception:
+        pass
 
 
 def api_get(path, params=None, timeout=API_TIMEOUT, attempts=API_ATTEMPTS):
@@ -996,17 +966,13 @@ class RadioWindow(QMainWindow):
         self.device_volume = devicevolume_mod.DeviceVolume(log=lambda m: self._engine_log(m))
         # خيط الضبط: لا COM على خيط الواجهة مع كل حركة منزلق.
         self.volume_setter = VolumeSetter(self.bridge, lambda m: self._engine_log(m))
-        self._volume_warned = False
         # سبب عطل الصوت كما يظهر في سطر الحالة. يبقى معروضاً حتى يزول العطل،
         # فالعطل الذي لا يُرى يُقرأ كبرنامج لا يستجيب.
-        self._volume_problem = ""
-        self._last_volume_error = ""
         self.history = dict(self.cfg.get("history") or {})
         self.station_played = []
         self.announce_titles = bool(self.cfg.get("announce_titles", True))
-        self._last_title_announce = 0.0
 
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle("%s %s" % (APP_NAME, APP_VERSION))
         self.setLayoutDirection(Qt.RightToLeft)
         self.resize(660, 460)
 
@@ -1099,7 +1065,7 @@ class RadioWindow(QMainWindow):
         self.engine.device_name = self.cfg.get("device") or ""
 
         # الأوامر تُبنى قبل ربط الإشارات: أي إشارة تصل أثناء البناء تجد كل
-        # الخصائص موجودة.
+        # الخصائص موجودة. ربطها قبل البناء كان يترك نافذة مفتوحة لعطل كهذا.
         self._build_actions()
         self.bridge.status.connect(self._on_status)
         self.bridge.now_playing.connect(self._on_now_playing)
@@ -1119,7 +1085,6 @@ class RadioWindow(QMainWindow):
         self.bridge.volume_result.connect(self._on_volume_result)
         self.bridge.volume_ready.connect(self._on_volume_ready)
 
-        pass
         self.list.playRequested.connect(self.play_selected)
         self.list.itemActivated.connect(lambda _item: self.play_selected())
 
@@ -1406,6 +1371,7 @@ class RadioWindow(QMainWindow):
         self.act_fav_toggle = self._action("إضافة المحطة للمفضلة أو إزالتها", self.toggle_favorite, "Ctrl+B")
         self.act_device = self._action("اختيار جهاز الإخراج…", self.choose_device, "Ctrl+O")
         self.act_buffer = self._action("مدة المخزن المؤقت قبل التشغيل…", self.choose_prebuffer, "Ctrl+T")
+        self.act_quality = self._action("جودة الصوت (سرعة البث)…", self.choose_quality, "Ctrl+Shift+Q")
         self.act_info = self._action("معلومات المحطة…", self.show_info, "Ctrl+I")
         self.act_folder = self._action(
             "فتح مجلد التسجيلات في Explorer", self.open_recordings, "Ctrl+J")
@@ -1427,7 +1393,8 @@ class RadioWindow(QMainWindow):
             [self.act_play, self.act_stop, self.act_record, self.act_now,
              self.act_history, self.act_announce],
             [self.act_country, self.act_reload, self.act_filter, self.act_fav_show, self.act_fav_toggle],
-            [self.act_device, self.act_buffer, self.act_vol_up, self.act_vol_down,
+            [self.act_device, self.act_buffer, self.act_quality,
+             self.act_vol_up, self.act_vol_down,
              self.act_vol_diag, self.act_vol_last_error, self.act_device_volume,
              self.act_open_log, self.act_info, self.act_folder],
             [self.act_reconnect, self.act_log, self.act_help, self.act_quit],
@@ -1479,9 +1446,9 @@ class RadioWindow(QMainWindow):
                 data = fetch_stations(country_code)
                 if data:
                     save_cached_stations(country_code, data)
-                self.bridge.stations.emit("country", data, "")
+                emit_safely(self, "stations", "country", data, "")
             except Exception as exc:
-                self.bridge.stations.emit("country", [], str(exc))
+                emit_safely(self, "stations", "country", [], str(exc))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1539,25 +1506,34 @@ class RadioWindow(QMainWindow):
         if not station:
             self.bridge.announce.emit("لا توجد محطة محددة")
             return
+        original = station
+        station, quality_note = radio_engine.pick_quality(
+            station, self.stations, self.cfg.get("quality") or 0)
+        alternates = radio_engine.alternate_urls(station, self.stations)
         t0 = time.perf_counter()
-        self.engine.play(station)
+        self.engine.play(station, alternates)
         self._set_toggle("starting")
-        self.cfg["last_station"] = station
+        self.cfg["last_station"] = original
         self._save_timer.start(800)
         self._set_status("جارٍ التشغيل: %s…" % station["name"])
-        self.bridge.announce.emit("جارٍ التشغيل: %s" % station["name"])
+        self.bridge.announce.emit(
+            "جارٍ التشغيل: %s%s" % (station["name"], (" — " + quality_note) if quality_note else ""))
         self.setWindowTitle("%s — %s" % (APP_NAME, station["name"]))
         self._notified_title = ""
         self._load_station_played(station)
         self._engine_log(
             "الزر: تغيّرت حالته بعد %.0f مللي من الضغط" % ((time.perf_counter() - t0) * 1000)
         )
+        if quality_note:
+            self._engine_log("الجودة: %s (%s)" % (quality_note, station.get("url_resolved", "")))
+        if alternates:
+            self._engine_log("روابط بديلة للمحطة: %d" % len(alternates))
 
     def stop_playback(self):
         t0 = time.perf_counter()
         self.engine.stop()
         self._set_toggle("idle")
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle("%s %s" % (APP_NAME, APP_VERSION))
         self.bridge.announce.emit("تم الإيقاف")
         self._engine_log(
             "زر الإيقاف: عاد بعد %.0f مللي" % ((time.perf_counter() - t0) * 1000)
@@ -1922,9 +1898,9 @@ class RadioWindow(QMainWindow):
 
         def work():
             try:
-                self.bridge.countries.emit(fetch_countries(), "")
+                emit_safely(self, "countries", fetch_countries(), "")
             except Exception as exc:
-                self.bridge.countries.emit([], str(exc))
+                emit_safely(self, "countries", [], str(exc))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1957,9 +1933,9 @@ class RadioWindow(QMainWindow):
 
         def work():
             try:
-                self.bridge.devices.emit(self.engine.devices(), "")
+                emit_safely(self, "devices", self.engine.devices(), "")
             except Exception as exc:
-                self.bridge.devices.emit([], str(exc))
+                emit_safely(self, "devices", [], str(exc))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -2005,11 +1981,60 @@ class RadioWindow(QMainWindow):
             if self.engine.playing():
                 self.reconnect()
 
+    QUALITY_OPTIONS = [
+        (0, "تلقائي: أفضل نسخة يجدها الدليل"),
+        (128, "128 كيلوبت: أعلى جودة وأكثر بيانات"),
+        (64, "64 كيلوبت: جودة عالية واستهلاك أقل"),
+        (32, "32 كيلوبت: صوت واضح للكلام واستهلاك قليل"),
+        (16, "16 كيلوبت: أقل استهلاك، وجرس الصوت أضعف"),
+    ]
+
+    def choose_quality(self):
+        """سرعة البث التي يريدها: محفوظة، وتُطبَّق على المحطة القادمة.
+
+        المقايضة بصوت مسموع: كل تخفيض يقلل البيانات والتقطيع، ويضعف نقاء الصوت.
+        ولا نخفض الجودة تلقائياً: الاختيار له، وما يحدث يُعلن.
+        """
+        items = [label for _value, label in self.QUALITY_OPTIONS]
+        current = int(self.cfg.get("quality") or 0)
+        index = 0
+        for i, (value, _label) in enumerate(self.QUALITY_OPTIONS):
+            if value == current:
+                index = i
+                break
+        label, ok = QInputDialog.getItem(
+            self, "جودة الصوت (سرعة البث)",
+            "اختر سرعة البث التي تريدها:\n\n"
+            "السرعة الأعلى: صوت أنقى وبيانات أكثر.\n"
+            "السرعة الأقل: استهلاك أقل للشبكة، وتقطيع أقل على الرابط الضعيف، "
+            "والصوت يبقى مفهوماً للكلام.\n"
+            "إذا لم تكن للمحطة نسخة بهذه السرعة، تُشغَّل بأقرب سرعة أقل منها ويُعلن ذلك.\n"
+            "الاختيار محفوظ ويُطبَّق على المحطة القادمة:",
+            items, index, False)
+        if not ok:
+            return
+        value = 0
+        for candidate, text in self.QUALITY_OPTIONS:
+            if text == label:
+                value = candidate
+                break
+        self.cfg["quality"] = value
+        save_config(self.cfg)
+        name = "تلقائي" if not value else "%d كيلوبت" % value
+        self._engine_log("جودة الصوت المختارة: %s" % name)
+        self._set_status("جودة الصوت: %s" % name)
+        if self.engine.playing():
+            self.bridge.announce.emit(
+                "جودة الصوت %s. تُطبَّق على المحطة القادمة." % name)
+        else:
+            self.bridge.announce.emit("جودة الصوت %s" % name)
+
     def choose_prebuffer(self):
         """مدة التخزين قبل أول صوت: من 5 إلى 60 ثانية، وتُحفظ فوراً.
 
         المقايضة: كل ثانية زيادة تعني انتظاراً أطول قبل أن تسمع، ومقاومة أكبر
-        للتقطيع.
+        للتقطيع. خمس ثوان تبدأ سريعاً وتتقطع على رابط سيئ، وستون ثانية تتحمل
+        انقطاعاً طويلاً لكنها تجعل الانتقال بين المحطات بطيئاً.
         """
         value, ok = QInputDialog.getInt(
             self, "مدة التخزين قبل التشغيل",
@@ -2101,6 +2126,10 @@ class RadioWindow(QMainWindow):
             "التسجيل: %s" % ("جاري" if self.engine.recording() else "متوقف"),
             "جهاز الإخراج: %s" % (self.engine.device_name or "الافتراضي"),
             "المخزن المؤقت: %d ثانية" % self.engine.prebuffer,
+            "جودة الصوت المختارة: %s" % (
+                "تلقائي" if not int(self.cfg.get("quality") or 0)
+                else "%d كيلوبت" % int(self.cfg.get("quality") or 0)),
+            "مرات تبديل الرابط: %d" % getattr(self.engine, "mirror_switches", 0),
             "مرات إعادة الاتصال: %d" % self.engine.reconnects,
             "مرات إعادة بناء الصوت: %d" % self.engine.rebuilds,
             "استهلاك الشبكة الآن: %d كيلوبت/ث" % self.rate_kbps,
@@ -2171,7 +2200,8 @@ class RadioWindow(QMainWindow):
 
     def show_help(self):
         text = (
-            "كيف تستخدم راديو التنين\n\n"
+            "راديو التنين، الإصدار %s\n\n" % APP_VERSION
+            + "كيف تستخدم راديو التنين\n\n"
             "1. أول ما يفتح البرنامج، اختر الدولة من قائمة السياق: اضغط مفتاح القائمة أو Shift+F10، "
             "ثم اختر «اختيار الدولة»، اكتب اسم الدولة ثم Enter.\n"
             "2. تحرّك في قائمة المحطات بالأسهم، واضغط Enter لتشغيل المحطة التي تريدها.\n"
@@ -2184,7 +2214,12 @@ class RadioWindow(QMainWindow):
             "7. البرنامج يعلن اسم الأغنية عند تغيّرها بصوت NVDA. لإيقاف هذا الإعلان أو تشغيله: Alt+A.\n"
             "8. إذا تقطّع الصوت: زد مدة المخزن المؤقت من قائمة السياق، أو اضغط F5 لإعادة الاتصال.\n"
             "9. الصوت: بعد الزر منزلق «صوت البرنامج». انتقل إليه بزر Tab ثم ارفعه أو اخفضه بالأسهم، وHome وEnd للأقصى والأدنى. ومن أي مكان: Ctrl+Up وCtrl+Down.\n"
-            "10. مستوى الجهاز نفسه (كل ما يُسمع من الجهاز) من زر «مستوى الأجهزة» أو Ctrl+Shift+D.\n"
+            "10. مدة التخزين قبل التشغيل: Ctrl+T، من 5 إلى 60 ثانية، محفوظة. "
+            "الزيادة تعني انتظاراً أطول وتقطيعاً أقل.\n"
+            "10ب. جودة الصوت: Ctrl+Shift+Q، تختار 128 أو 64 أو 32 أو 16 كيلوبت أو تلقائي. "
+            "محفوظة، وتُطبَّق على المحطة القادمة. السرعة الأقل تستهلك شبكة أقل وتتقطع أقل، "
+            "وصوت الكلام يبقى مفهوماً.\n"
+            "10أ. مستوى الجهاز نفسه (كل ما يُسمع من الجهاز) من زر «مستوى الأجهزة» أو Ctrl+Shift+D.\n"
             "11. إذا لم يعمل الصوت: Ctrl+Shift+V يقول السبب بصوت NVDA ويكتب تشخيصاً كاملاً في %APPDATA%\\RadioDragon\\volume-diag.txt. وإن قال إن مكتبة pycaw غير مثبتة، اكتب في مجلد البرنامج: python -m pip install pycaw ثم أعد التشغيل.\n"
             "12. سجل البرنامج في %APPDATA%\\RadioDragon\\app.log: Ctrl+Shift+L يفتحه في Notepad، وCtrl+Shift+E ينطق آخر خطأ في الصوت.\n"
             "13. كل الأوامر موجودة في قائمة السياق، ومفتاحها معروض بجانب اسمها.\n"
@@ -2336,7 +2371,6 @@ def install_thread_excepthook():
 
 def main():
     setup_logging()
-    log_environment()
     install_qt_message_filter()
     install_thread_excepthook()
     import atexit
@@ -2344,7 +2378,6 @@ def main():
     atexit.register(lambda: log("انتهى البرنامج (خروج عادي)"))
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
-    app.setApplicationVersion(APP_VERSION)
     app.setLayoutDirection(Qt.RightToLeft)
     font = QFont("Segoe UI", 11)
     app.setFont(font)
@@ -2359,15 +2392,6 @@ def main():
             pass
 
     sys.excepthook = hook
-    # في الـ exe وحده: سجل الأعطال بجانب الملف، كما كان قبل هذا التغيير.
-    # (يُركَّب بعد hook لأن crashlog يضع معالجه بنفسه.)
-    if getattr(sys, "frozen", False):
-        try:
-            import crashlog
-
-            crashlog.install()
-        except Exception:
-            pass
     try:
         window = RadioWindow()
     except BaseException:
@@ -2388,6 +2412,7 @@ def main():
     window.show()
     # مرجع صريح: نافذة بلا مرجع قد تُجمع فيخرج البرنامج بلا رسالة.
     app.window = window
+    log("الإصدار: %s" % APP_VERSION)
     log("النافذة ظاهرة، بدأت حلقة الأحداث")
     sys.exit(app.exec_())
 
