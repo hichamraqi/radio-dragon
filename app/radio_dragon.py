@@ -1144,9 +1144,17 @@ class RadioWindow(QMainWindow):
     # ---------------- سجل ----------------
 
     def _engine_log(self, message, emit=True):
+        """كل سطر سجل يمر من هنا: يُكتب في الملف دائماً، ويُعرض إن كانت النافذة حيّة.
+
+        الخيوط الخلفية (الضبط، الشبكة) قد تُسجّل بعد إغلاق النافذة، فيكون جسم
+        Qt محذوفاً وemit يرفع RuntimeError داخل خيط لا يقرأه أحد.
+        """
         log(message)
         if emit:
-            self.bridge.logline.emit(message)
+            try:
+                self.bridge.logline.emit(message)
+            except RuntimeError:
+                pass
 
     def _log_status_change(self, text):
         """سطر الحالة يُسجَّل عند تغيّره فقط.
