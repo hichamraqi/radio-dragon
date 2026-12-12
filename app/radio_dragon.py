@@ -8,12 +8,14 @@
 
 import json
 import logging
+import logging.handlers
 import os
 import platform
 import re
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 import urllib.request
 
@@ -23,6 +25,7 @@ from PyQt5.QtWidgets import (
     QAbstractItemView,
     QAction,
     QApplication,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
@@ -37,12 +40,15 @@ from PyQt5.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSlider,
+    QStyle,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
 import appinfo
 import countries_ar
+import devicevolume as devicevolume_mod
 import radio_engine
 import volume as volume_mod
 import updater
@@ -72,8 +78,34 @@ def app_dir():
 
 CONFIG_DIR = app_dir()
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
-LOG_PATH = os.path.join(CONFIG_DIR, "radio.log")
+LOG_PATH = os.path.join(CONFIG_DIR, "app.log")
+LOG_MAX_BYTES = 512 * 1024
+LOG_BACKUPS = 3
 COUNTRIES_CACHE = os.path.join(CONFIG_DIR, "countries.json")
+
+
+def stations_cache_path(country_code):
+    return os.path.join(CONFIG_DIR, "stations-%s.json" % (country_code or "MA").upper())
+
+
+def load_cached_stations(country_code):
+    """آخر قائمة جيدة محفوظة على القرص، تُعرض فوراً قبل أي شبكة."""
+    try:
+        with open(stations_cache_path(country_code), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict) and item.get("name")]
+    except Exception:
+        pass
+    return []
+
+
+def save_cached_stations(country_code, stations):
+    try:
+        with open(stations_cache_path(country_code), "w", encoding="utf-8") as fh:
+            json.dump(stations, fh, ensure_ascii=False)
+    except Exception as exc:
+        log("تعذر حفظ قائمة المحطات: %s" % exc)
 
 
 def recordings_dir():
@@ -86,15 +118,30 @@ def recordings_dir():
 
 
 def setup_logging():
+    """سجل واحد يُضاف إليه، بحدّ حجم ودوران، فلا ينمو بلا نهاية.
+
+    المستخدم طلب مرتين أن يكون للبرنامج ملف سجل يقرأه بنفسه، فكل ما يقوله
+    البرنامج في سطر الحالة يُكتب هنا أيضاً.
+    """
     try:
-        logging.basicConfig(
-            filename=LOG_PATH,
-            level=logging.INFO,
-            format="%(asctime)s  %(levelname)s  %(message)s",
+        handler = logging.handlers.RotatingFileHandler(
+            LOG_PATH,
+            maxBytes=LOG_MAX_BYTES,
+            backupCount=LOG_BACKUPS,
             encoding="utf-8",
         )
+        handler.setFormatter(logging.Formatter("%(asctime)s  %(levelname)s  %(message)s"))
+        root = logging.getLogger()
+        root.setLevel(logging.INFO)
+        for old_handler in list(root.handlers):
+            root.removeHandler(old_handler)
+        root.addHandler(handler)
     except Exception:
         pass
+
+
+def log(message):
+    logging.info(message)
 
 
 def log_environment():
@@ -140,10 +187,6 @@ def log_environment():
         log("تعذر قراءة مجلد ملحقات Qt: %s" % exc)
 
 
-def log(message):
-    logging.info(message)
-
-
 def load_config():
     defaults = {
         "country": "MA",
@@ -171,17 +214,29 @@ def save_config(cfg):
         log("تعذر حفظ الإعدادات: %s" % exc)
 
 
-def api_get(path, params=None, timeout=20):
+API_TIMEOUT = 12
+API_ATTEMPTS = 2
+
+
+def api_get(path, params=None, timeout=API_TIMEOUT, attempts=API_ATTEMPTS):
+    """طلب من دليل المحطات: مهلة محددة، ومحاولة ثانية، ثم رسالة يقول فيها ما يفعله.
+
+    الشبكة قد تتأخر لحظة أو مرآة قد تتعثر؛ طلب واحد بمهلة عشرين ثانية كان
+    يترك المستخدم أمام قائمة فارغة ورسالة استثناء إنجليزية.
+    """
     query = ("?" + urllib.parse.urlencode(params)) if params else ""
     last = None
     for base in MIRRORS:
-        try:
-            req = urllib.request.Request(base + path + query, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8", "replace"))
-        except Exception as exc:
-            last = exc
-    raise IOError("تعذر الوصول إلى دليل المحطات (%s)" % last)
+        for attempt in range(attempts):
+            try:
+                req = urllib.request.Request(
+                    base + path + query, headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8", "replace"))
+            except Exception as exc:
+                last = exc
+                time.sleep(0.4 * (attempt + 1))
+    raise IOError(str(last) if last is not None else "بلا استجابة")
 
 
 def supported_codec(station):
@@ -352,6 +407,64 @@ class Speaker:
             self.dll = None
 
 
+class VolumeSetter(threading.Thread):
+    """يضبط مستوى الصوت على خيط مستقل، ويحتفظ بآخر قيمة فقط.
+
+    COM على خيط الواجهة مع كل حركة منزلق هو سبب ثقل المنزلق: كل ضبط يعدّد
+    الأجهزة والجلسات. هنا يُنشأ التحكم على هذا الخيط (فتُهيّأ COM عليه)،
+    والقيم الوسيطة تُستبدل، فلا يُنفَّذ من سحب واحد إلا آخر قيمة.
+    """
+
+    def __init__(self, bridge, log):
+        super().__init__(daemon=True)
+        self.bridge = bridge
+        self.log = log
+        self.control = None
+        self._lock = threading.Lock()
+        self._pending = None
+        self._wake = threading.Event()
+        self._halt = False
+
+    def post(self, level):
+        with self._lock:
+            self._pending = int(level)
+        self._wake.set()
+
+    def stop(self):
+        self._halt = True
+        self._wake.set()
+
+    def run(self):
+        try:
+            self.control = volume_mod.VolumeControl(log=self.log)
+        except Exception as exc:
+            self.log("تعذر إنشاء التحكم بالصوت على خيط الضبط: %s" % exc)
+            self.bridge.volume_ready.emit(False, "", "تعذر إنشاء التحكم بالصوت: %s" % exc)
+            return
+        self.bridge.volume_ready.emit(
+            bool(getattr(self.control, "import_ok", False)),
+            getattr(self.control, "pycaw_version", "") or "",
+            getattr(self.control, "reason", "") or "",
+        )
+        while not self._halt:
+            self._wake.wait(0.5)
+            self._wake.clear()
+            if self._halt:
+                break
+            with self._lock:
+                level = self._pending
+                self._pending = None
+            if level is None:
+                continue
+            self.control.verify_again = False
+            ok = self.control.set(level)
+            self.bridge.volume_result.emit(
+                bool(ok),
+                int(self.control.session_level if self.control.session_level is not None else -1),
+                getattr(self.control, "reason", "") or "",
+            )
+
+
 class Bridge(QObject):
     status = pyqtSignal(str)
     now_playing = pyqtSignal(str)
@@ -363,7 +476,8 @@ class Bridge(QObject):
     audio_started = pyqtSignal()
     announce = pyqtSignal(str)
     logline = pyqtSignal(str)
-    restart_requested = pyqtSignal()
+    volume_ready = pyqtSignal(bool, str, str)
+    volume_result = pyqtSignal(bool, int, str)
 
 
 class ReadOnlyTextView(QPlainTextEdit):
@@ -400,6 +514,32 @@ class StationList(QListWidget):
         super().keyPressEvent(event)
 
 
+# تنبيه لمن يعدّل هذا الملف: لا تُعِد الوراثة المختلطة مع أصناف Qt.
+# class PickDialog(TabChain, QDialog) أسقطت العملية على ويندوز بخطأ
+# "Windows fatal exception: access violation" عند إنشاء الصنف نفسه: لا نافذة،
+# ولا سجل، ولا أثر. الطريقة الصحيحة: دالة عادية (tab_step) يستدعيها كل صنف
+# من focusNextPrevChild، والوراثة تبقى من صنف Qt وحده.
+def tab_step(widget, forward):
+    """ينقل التركيز خطوة واحدة داخل سلسلة صريحة.
+
+    كانت هذه طريقةً في صنف مختلط يُورَّث مع أصناف Qt (class X(TabChain, QDialog))،
+    وذلك يُنتج تحذيرات Python تسمّي سطر الصنف نفسه في الطرفية، وهو ما يراه
+    المستخدم ويظنّه عطلاً. الآن هي دالة عادية، ولا وراثة مختلطة في البرنامج.
+    """
+    chain = [item for item in widget.focus_chain()
+             if item is not None and item.isVisible() and item.isEnabled()]
+    if not chain:
+        return False
+    current = QApplication.focusWidget()
+    if current in chain:
+        index = chain.index(current)
+        target = chain[(index + (1 if forward else -1)) % len(chain)]
+    else:
+        target = chain[0] if forward else chain[-1]
+    target.setFocus(Qt.TabFocusReason)
+    return True
+
+
 class PickDialog(QDialog):
     """قائمة اختيار واحدة: تصفية بالكتابة ثم Enter."""
 
@@ -428,6 +568,7 @@ class PickDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self.buttons = buttons
         self.setTabOrder(self.filter, self.list)
         self.setTabOrder(self.list, buttons)
         self.setTabOrder(buttons, self.filter)
@@ -450,6 +591,13 @@ class PickDialog(QDialog):
         if self.list.currentRow() < 0 and self.list.count():
             self.list.setCurrentRow(0)
 
+    def focusNextPrevChild(self, forward):
+        return tab_step(self, forward)
+
+    def focus_chain(self):
+        return [self.filter, self.list, self.buttons.button(QDialogButtonBox.Ok),
+                self.buttons.button(QDialogButtonBox.Cancel)]
+
     def selected_key(self):
         item = self.list.currentItem()
         return item.data(Qt.UserRole) if item else None
@@ -457,6 +605,12 @@ class PickDialog(QDialog):
 
 class ListDialog(QDialog):
     """قائمة قراءة: يتنقل فيها قارئ الشاشة بالأسهم عنصراً عنصراً."""
+
+    def focusNextPrevChild(self, forward):
+        return tab_step(self, forward)
+
+    def focus_chain(self):
+        return [self.list, self.buttons.button(QDialogButtonBox.Close)]
 
     def __init__(self, parent, title, header, items):
         super().__init__(parent)
@@ -484,6 +638,7 @@ class ListDialog(QDialog):
         buttons.rejected.connect(self.reject)
         buttons.accepted.connect(self.accept)
         layout.addWidget(buttons)
+        self.buttons = buttons
         self.setTabOrder(self.list, buttons)
         self.setTabOrder(buttons, self.list)
 
@@ -507,6 +662,292 @@ class TextViewDialog(QDialog):
         self.setTabOrder(view, buttons)
         self.setTabOrder(buttons, view)
         self.view = view
+        self.buttons = buttons
+
+    def focusNextPrevChild(self, forward):
+        return tab_step(self, forward)
+
+    def focus_chain(self):
+        return [self.view, self.buttons.button(QDialogButtonBox.Close)]
+
+
+class DeviceVolumeRow(QWidget):
+    """سطر واحد: جهاز ومزلقه. كل تغيير يُطبَّق فوراً ويُقرأ مرتجعه."""
+
+    def __init__(self, parent, index, devices, backend, announce, on_route=None,
+                 on_level=None):
+        super().__init__(parent)
+        self.backend = backend
+        self.announce = announce
+        self.on_route = on_route
+        self.on_level = on_level
+        self.index = index
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+
+        self.combo = QComboBox(self)
+        for ident, name in devices:
+            self.combo.addItem(name, ident)
+        self.combo.setAccessibleName("جهاز السطر %d" % index)
+        self.combo.setAccessibleDescription(
+            "اختر جهاز الإخراج لهذا السطر بالأسهم، ثم انتقل بزر Tab إلى مزلق مستواه.")
+        self.combo.setMinimumWidth(190)
+
+        self.slider = QSlider(Qt.Horizontal, self)
+        self.slider.setRange(0, 100)
+        self.slider.setSingleStep(5)
+        self.slider.setPageStep(10)
+        self.slider.setTickInterval(25)
+        self.slider.setTickPosition(QSlider.TicksBelow)
+        self.slider.setMinimumWidth(170)
+        self.slider.setAccessibleName("مستوى السطر %d" % index)
+
+        self.value_label = QLabel("…", self)
+        self.value_label.setMinimumWidth(56)
+
+        self.btn_route = QPushButton("شغّل على الجهاز ده", self)
+        self.btn_route.setAccessibleName("شغّل على الجهاز ده")
+        self.btn_route.setAccessibleDescription(
+            "يجعل البرنامج يبث على هذا الجهاز، وهو نفس اختيار جهاز الإخراج من Ctrl+O.")
+        self.btn_route.clicked.connect(self._route)
+
+        row.addWidget(self.combo, 3)
+        row.addWidget(self.slider, 3)
+        row.addWidget(self.value_label, 1)
+        row.addWidget(self.btn_route, 2)
+
+        self.combo.currentIndexChanged.connect(self._load_current)
+        self.slider.valueChanged.connect(self._apply_current)
+        self._load_current()
+
+    def device_id(self):
+        return self.combo.currentData()
+
+    def _describe_slider(self, level):
+        self.slider.setAccessibleDescription(
+            "مستوى %s الآن %d بالمئة. الأسهم تغيّره فوراً."
+            % (self.combo.currentText(), level))
+
+    def _load_current(self, *_args):
+        ident = self.device_id()
+        if not ident:
+            return
+        level = self.backend.get_level(ident)
+        if level is None:
+            self.value_label.setText("؟")
+            self.slider.setAccessibleDescription(
+                "تعذر قراءة مستوى %s" % self.combo.currentText())
+            return
+        self.slider.blockSignals(True)
+        self.slider.setValue(level)
+        self.slider.blockSignals(False)
+        self.value_label.setText("%d%%" % level)
+        self._describe_slider(level)
+
+    def _apply_current(self, value):
+        ident = self.device_id()
+        if not ident:
+            return
+        success, actual, reason = self.backend.set_level(ident, value)
+        shown = actual if actual is not None else value
+        self.value_label.setText("%d%%" % shown)
+        if success:
+            self._describe_slider(shown)
+            # يُحفظ فوراً، لا عند الإغلاق: قد يغلق البرنامج قبل أن يضغط «إغلاق».
+            if self.on_level is not None:
+                self.on_level(ident, self.combo.currentText(), shown)
+        else:
+            self.announce("تعذر ضبط %s: %s" % (self.combo.currentText(), reason or "سبب غير معروف"))
+
+    def restore_level(self, level):
+        """يعيد مستوى محفوظاً إلى ويندوز، بلا إشعار معاودة الحفظ.
+
+        يعيد (نجاح، المعروض، السبب).
+        """
+        ident = self.device_id()
+        if not ident:
+            return False, level, "لا جهاز"
+        success, actual, reason = self.backend.set_level(ident, level)
+        shown = actual if actual is not None else int(level)
+        self.slider.blockSignals(True)
+        self.slider.setValue(shown)
+        self.slider.blockSignals(False)
+        self.value_label.setText("%d%%" % shown)
+        self._describe_slider(shown)
+        return success, shown, reason
+
+    def _route(self):
+        name = self.combo.currentText()
+        self.announce("شغّل على %s" % name)
+        if self.on_route is not None:
+            self.on_route(name)
+
+    def level(self):
+        return self.slider.value()
+
+
+class DeviceVolumeDialog(QDialog):
+    """نافذة مستوى الأجهزة: سطر لكل جهاز، بلا زر حفظ، وكل تغيير يُطبَّق فوراً."""
+
+    MAX_ROWS = 8
+
+    def __init__(self, parent, backend, saved_rows, announce, diag_path=None, on_route=None,
+                 on_level=None, log=None):
+        super().__init__(parent)
+        self.backend = backend
+        self.announce = announce
+        self.on_route = on_route
+        self.on_level = on_level
+        self.log = log or (lambda message: None)
+        self.rows = []
+        self.setWindowTitle("مستوى الأجهزة")
+        self.setMinimumWidth(720)
+
+        outer = QVBoxLayout(self)
+        intro = QLabel(
+            "هذه النافذة تضبط مستوى كل جهاز إخراج في ويندوز، أي كل ما يُسمع من ذلك الجهاز. "
+            "وهي لا تحدّد من أي جهاز يخرج صوت البرنامج. "
+            "لتغيير جهاز خروج البرنامج اضغط «شغّل على الجهاز ده» في السطر الذي تريده، أو Ctrl+O. "
+            "منزلق «صوت البرنامج» في النافذة الرئيسية يضبط صوت البرنامج وحده. "
+            "الصوت الذي تسمعه = صوت البرنامج × مستوى الجهاز، فرفع أحدهما لا يلغي الآخر.",
+            self,
+        )
+        intro.setWordWrap(True)
+        intro.setAccessibleName("شرح العلاقة بين صوت البرنامج ومستوى الأجهزة")
+        outer.addWidget(intro)
+
+        self.devices = backend.devices() if backend.available else []
+        if not backend.available:
+            note = QLabel(self._unavailable_text(diag_path), self)
+            note.setWordWrap(True)
+            note.setAccessibleName(note.text())
+            outer.addWidget(note)
+        elif not self.devices:
+            note = QLabel(
+                "لا أجهزة إخراج نشطة الآن: %s" % (backend.reason or "غير معروف"), self)
+            note.setWordWrap(True)
+            note.setAccessibleName(note.text())
+            outer.addWidget(note)
+
+        self.rows_box = QVBoxLayout()
+        self.rows_box.setSpacing(10)
+        outer.addLayout(self.rows_box)
+
+        controls = QHBoxLayout()
+        self.btn_add = QPushButton("إضافة سطر", self)
+        self.btn_add.setAccessibleDescription("يضيف سطراً لجهاز إضافي، حتى ثمانية أسطر.")
+        self.btn_add.clicked.connect(lambda: self.add_row())
+        self.btn_remove = QPushButton("حذف آخر سطر", self)
+        self.btn_remove.setAccessibleDescription("يحذف آخر سطر في النافذة.")
+        self.btn_remove.clicked.connect(self.remove_row)
+        self.btn_close = QPushButton("إغلاق", self)
+        self.btn_close.setAccessibleDescription("يغلق النافذة. لا يوجد زر حفظ، فكل تغيير محفوظ فوراً.")
+        self.btn_close.setDefault(True)
+        self.btn_close.clicked.connect(self.accept)
+        controls.addWidget(self.btn_add)
+        controls.addWidget(self.btn_remove)
+        controls.addStretch(1)
+        controls.addWidget(self.btn_close)
+        outer.addLayout(controls)
+
+        if not self.devices:
+            for button in (self.btn_add, self.btn_remove):
+                button.setEnabled(False)
+        else:
+            entries = list(saved_rows or [])[: self.MAX_ROWS]
+            for entry in entries:
+                self.add_row(entry)
+            while len(self.rows) < 2 and len(self.rows) < len(self.devices) + 1:
+                if not self.add_row():
+                    break
+        self._wire_tab_order()
+
+    def _unavailable_text(self, diag_path):
+        """لماذا هذه النافذة بلا أثر، وما الذي يصلحه، بالعربية الصريحة."""
+        reason = self.backend.reason or "سبب غير معروف"
+        lines = [
+            "مستوى الأجهزة لا يعمل الآن، فهذه النافذة لن تغيّر شيئاً.",
+            "السبب: %s" % reason,
+        ]
+        if not getattr(self.backend, "import_ok", True):
+            lines.append(
+                "الحل: اكتب هذا الأمر في مجلد البرنامج ثم أعد تشغيله: "
+                "python -m pip install pycaw")
+        if diag_path:
+            lines.append("التشخيص الكامل في هذا الملف: %s" % diag_path)
+        return "\n".join(lines)
+
+    def add_row(self, entry=None):
+        if not self.devices or len(self.rows) >= self.MAX_ROWS:
+            return False
+        row = DeviceVolumeRow(
+            self, len(self.rows) + 1, self.devices, self.backend, self.announce,
+            on_route=self.on_route, on_level=self.on_level)
+        if entry:
+            index = row.combo.findData(entry.get("id"))
+            if index < 0 and entry.get("name"):
+                wanted = str(entry.get("name")).strip().lower()
+                for i in range(row.combo.count()):
+                    if row.combo.itemText(i).strip().lower() == wanted:
+                        index = i
+                        break
+            if index >= 0:
+                row.combo.setCurrentIndex(index)
+                if entry.get("level") is not None and not entry.get("legacy"):
+                    self._restore_row(row, int(entry["level"]))
+        elif self.rows:
+            # سطر جديد بلا اختيار محفوظ: ابدأ بجهاز مختلف عن السطر الأول إن أمكن
+            row.combo.setCurrentIndex(len(self.rows) % len(self.devices))
+        self.rows_box.addWidget(row)
+        self.rows.append(row)
+        self._wire_tab_order()
+        return True
+
+    def _restore_row(self, row, level):
+        """يعيد مستوى حفظه هو لهذا الجهاز، فقط إن اختلف عمّا في ويندوز الآن."""
+        current = row.level()
+        if current == level:
+            return
+        success, shown, reason = row.restore_level(level)
+        name = row.combo.currentText()
+        if success:
+            self.log("أُعيد المستوى المحفوظ: %s = %d%% (كان %d%%)" % (name, shown, current))
+        elif reason:
+            self.log("تعذر إعادة مستوى %s: %s" % (name, reason))
+
+    def remove_row(self):
+        if len(self.rows) <= 1:
+            self.announce("لا يمكن حذف السطر الأخير")
+            return
+        row = self.rows.pop()
+        self.rows_box.removeWidget(row)
+        row.setParent(None)
+        row.deleteLater()
+        self._wire_tab_order()
+        self.announce("حُذف السطر الأخير")
+
+    def focusNextPrevChild(self, forward):
+        return tab_step(self, forward)
+
+    def focus_chain(self):
+        """صف بصف: مربع اختيار الجهاز ثم مزلق مستواه، ثم الأزرار، ثم إغلاق."""
+        chain = []
+        for row in self.rows:
+            chain.extend([row.combo, row.slider, row.btn_route])
+        chain.extend([self.btn_add, self.btn_remove, self.btn_close])
+        return chain
+
+    def _wire_tab_order(self):
+        chain = self.focus_chain()
+        for first, second in zip(chain, chain[1:]):
+            self.setTabOrder(first, second)
+
+    def levels(self):
+        return [
+            {"id": row.device_id(), "name": row.combo.currentText(), "level": row.level()}
+            for row in self.rows if row.device_id()
+        ]
 
 
 class RadioWindow(QMainWindow):
@@ -524,9 +965,17 @@ class RadioWindow(QMainWindow):
         self.loading = False
         self.recording_started = None
         self._last_status_push = 0.0
-        self.volume = volume_mod.VolumeControl(log=lambda m: self._engine_log(m))
-        self.volume.level = int(self.cfg.get("volume", 100) or 100)
+        # لا COM عند البناء: التحكم يُنشأ عند أول حاجة، فلا يتأخر ظهور النافذة
+        # ولا يمكن لعطل في الصوت أن يمنع الإقلاع.
+        self._volume = None
+        self.device_volume = devicevolume_mod.DeviceVolume(log=lambda m: self._engine_log(m))
+        # خيط الضبط: لا COM على خيط الواجهة مع كل حركة منزلق.
+        self.volume_setter = VolumeSetter(self.bridge, lambda m: self._engine_log(m))
         self._volume_warned = False
+        # سبب عطل الصوت كما يظهر في سطر الحالة. يبقى معروضاً حتى يزول العطل،
+        # فالعطل الذي لا يُرى يُقرأ كبرنامج لا يستجيب.
+        self._volume_problem = ""
+        self._last_volume_error = ""
         self.history = dict(self.cfg.get("history") or {})
         self.station_played = []
         self.announce_titles = bool(self.cfg.get("announce_titles", True))
@@ -559,8 +1008,8 @@ class RadioWindow(QMainWindow):
         self.btn_toggle.clicked.connect(self.toggle_playback)
         buttons.addWidget(self.btn_toggle)
 
-        self.volume_label = QLabel("الصوت: 100%", central)
-        self.volume_label.setAccessibleName("الصوت 100 بالمئة")
+        self.volume_label = QLabel("صوت البرنامج: 100%", central)
+        self.volume_label.setAccessibleName("صوت البرنامج 100 بالمئة")
         buttons.addWidget(self.volume_label)
 
         self.volume_slider = QSlider(Qt.Horizontal, central)
@@ -570,11 +1019,21 @@ class RadioWindow(QMainWindow):
         self.volume_slider.setTickInterval(25)
         self.volume_slider.setTickPosition(QSlider.TicksBelow)
         self.volume_slider.setMinimumWidth(170)
-        self.volume_slider.setAccessibleName("مستوى الصوت")
+        self.volume_slider.setAccessibleName("صوت البرنامج")
         self.volume_slider.setAccessibleDescription(
-            "ارفع الصوت أو اخفضه بالأسهم، وHome وEnd للأقصى والأدنى.")
+            "صوت هذا البرنامج وحده. الأسهم ترفعه وتخفضه، وHome وEnd للأقصى والأدنى. "
+            "مستوى الجهاز نفسه من زر مستوى الأجهزة المجاور.")
         self.volume_slider.valueChanged.connect(self._on_volume_changed)
         buttons.addWidget(self.volume_slider)
+
+        self.btn_device_volume = QPushButton("مستوى الأجهزة…", central)
+        self.btn_device_volume.setAccessibleName("مستوى الأجهزة")
+        self.btn_device_volume.setAccessibleDescription(
+            "يفتح نافذة فيها سطر لكل جهاز إخراج، بمربع اختيار ومزلق لمستوى ذلك الجهاز في ويندوز. "
+            "منزلق البرنامج يضبط صوت البرنامج، وهذه تضبط مستوى الجهاز، والاثنان يتضاعفان.")
+        self.btn_device_volume.setMinimumHeight(30)
+        self.btn_device_volume.clicked.connect(self.open_device_volumes)
+        buttons.addWidget(self.btn_device_volume)
         buttons.addStretch(1)
         layout.addLayout(buttons)
         self.volume_slider.blockSignals(True)
@@ -593,7 +1052,8 @@ class RadioWindow(QMainWindow):
         self.setCentralWidget(central)
         self.setTabOrder(self.list, self.btn_toggle)
         self.setTabOrder(self.btn_toggle, self.volume_slider)
-        self.setTabOrder(self.volume_slider, self.status)
+        self.setTabOrder(self.volume_slider, self.btn_device_volume)
+        self.setTabOrder(self.btn_device_volume, self.status)
         self.setTabOrder(self.status, self.list)
 
         self.engine = radio_engine.RadioEngine(
@@ -620,8 +1080,9 @@ class RadioWindow(QMainWindow):
         self._update_toggle()
         self.bridge.announce.connect(self.speaker.speak)
         self.bridge.logline.connect(self._append_log)
-        self.bridge.restart_requested.connect(self._restart_now)
-        self.bridge.status.connect(lambda t: self._engine_log("حالة: %s" % t, emit=False))
+        self.bridge.status.connect(self._log_status_change)
+        self.bridge.volume_result.connect(self._on_volume_result)
+        self.bridge.volume_ready.connect(self._on_volume_ready)
 
         self.log_lines = []
         self._build_actions()
@@ -633,9 +1094,34 @@ class RadioWindow(QMainWindow):
         self.timer.start(10000)
 
         self._load_stations(self.cfg.get("country") or "MA", self.cfg.get("view") or "country")
-        if self.cfg.get("auto_update", True) and time.time() - float(self.cfg.get("last_update_check") or 0) > 86400:
-            self._update_check(manual=False)
+        # بعد ظهور النافذة وبعد أن ينطلق طلب المحطات: اكتب التشخيص، وانطق العطل
+        # الدائم مرة. كان يبدأ فوراً فيزاحم تحميل المحطات على جهاز بطيء.
+        QTimer.singleShot(900, self._restore_levels_async)
+        QTimer.singleShot(1200, self._setup_tray)
+        QTimer.singleShot(1500, self._dialog_self_test)
+        QTimer.singleShot(4000, self._volume_startup)
+        # بعد أن يعمل حلقة الأحداث: خيط الضبط يبدأ، فلا شيء يعمل أثناء البناء.
+        QTimer.singleShot(0, self.volume_setter.start)
         log("بدأ التطبيق")
+
+    @property
+    def volume(self):
+        """التحكم بالصوت، يُنشأ عند أول استخدام لا عند الإقلاع."""
+        if self._volume is None:
+            self._volume = volume_mod.VolumeControl(log=lambda m: self._engine_log(m))
+            self._volume.level = int(self.cfg.get("volume", 100) or 100)
+        return self._volume
+
+    @volume.setter
+    def volume(self, value):
+        self._volume = value
+
+    def focusNextPrevChild(self, forward):
+        return tab_step(self, forward)
+
+    def focus_chain(self):
+        """محطات Tab في النافذة الرئيسية: القائمة، الزر، المنزلق، زر الأجهزة، الحالة."""
+        return [self.list, self.btn_toggle, self.volume_slider, self.btn_device_volume, self.status]
 
     # ---------------- سجل ----------------
 
@@ -644,11 +1130,212 @@ class RadioWindow(QMainWindow):
         if emit:
             self.bridge.logline.emit(message)
 
+    def _log_status_change(self, text):
+        """سطر الحالة يُسجَّل عند تغيّره فقط.
+
+        تسجيل كل نبضة كان يكتب 827 سطر «جاري التخزين المؤقت N%» في تشغيل واحد،
+        فيصير السجل غير مقروء للإنسان وللمطوّر.
+        """
+        if text == getattr(self, "_last_logged_status", None):
+            return
+        self._last_logged_status = text
+        self._engine_log("حالة: %s" % text, emit=False)
+
     def _append_log(self, message):
         stamp = time.strftime("%H:%M:%S")
         self.log_lines.append("[%s] %s" % (stamp, message))
         if len(self.log_lines) > 800:
             del self.log_lines[:200]
+
+    # ---------------- الصوت: التشخيص والفشل المعلن ----------------
+
+    def volume_diag_path(self):
+        return os.path.join(CONFIG_DIR, "volume-diag.txt")
+
+    def _write_volume_diag(self, note="", scan=True):
+        """يكتب ملف التشخيص ويُعيد مساره، أو نصاً فارغاً إن تعذر."""
+        try:
+            path = volume_mod.write_diagnostics(
+                self.volume_diag_path(), self.volume, self.device_volume, note, scan)
+            self._engine_log("تشخيص الصوت مكتوب في: %s" % path)
+            return path
+        except Exception as exc:
+            self._engine_log("تعذر كتابة ملف تشخيص الصوت: %s" % exc)
+            return ""
+
+    def _setup_tray(self):
+        """إشعارات النظام عند تغيّر الأغنية، بلا مكتبات إضافية.
+
+        QSystemTrayIcon.showMessage يعرض إشعار ويندوز، ويقرأه NVDA. إن لم تكن
+        صينية النظام متاحة (أو فشل إنشاؤها) ننتقل إلى سطر الحالة والسجل،
+        ولا نُسقط البرنامج في أي حال.
+        """
+        self.tray = None
+        if not sys.platform.startswith("win"):
+            self._engine_log("إشعارات النظام: غير ويندوز، سأستعمل سطر الحالة")
+            return
+        try:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                self._engine_log("إشعارات النظام: صينية النظام غير متاحة، سأستعمل سطر الحالة")
+                return
+            icon = self.windowIcon()
+            if icon.isNull():
+                icon = self.style().standardIcon(QStyle.SP_MediaVolume)
+            tray = QSystemTrayIcon(icon, self)
+            tray.setToolTip(APP_NAME)
+            tray.setVisible(True)
+            self.tray = tray
+            self._engine_log("إشعارات النظام: مفعّلة")
+        except Exception as exc:
+            self.tray = None
+            self._engine_log("إشعارات النظام: تعذر إنشاؤها (%s)، سأستعمل سطر الحالة" % exc)
+
+    def _notify_track(self, title):
+        """إشعار واحد لكل عنوان جديد: اسم المحطة ثم اسم المقطوعة."""
+        title = (title or "").strip()
+        if not title or title == getattr(self, "_notified_title", None):
+            return
+        self._notified_title = title
+        station = (self.engine.station or {}).get("name") or ""
+        body = "%s — %s" % (station, title) if station else title
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            try:
+                tray.showMessage(APP_NAME, body, QSystemTrayIcon.Information, 5000)
+                self._engine_log("إشعار: %s" % body)
+                return
+            except Exception as exc:
+                self._engine_log("تعذر إظهار الإشعار (%s)، سأستعمل سطر الحالة" % exc)
+        self._set_status("الآن: %s" % body)
+        self._engine_log("إشعار (سطر الحالة): %s" % body)
+
+    def _dialog_self_test(self):
+        """ينشئ كل نافذة مرة واحدة ويسجّل سطراً لكل صنف.
+
+        إن أسقط صنفٌ العملية بسقوط أصلي (access violation) فلا استثناء ولا أثر:
+        آخر سطر في السجل يكون اسم الصنف الذي كان يُنشأ. وإن نُشئ، فالسطر يقول ذلك.
+        """
+        tests = [
+            ("PickDialog", lambda: PickDialog(
+                self, "فحص", "فحص", [("", "الافتراضي")], "")),
+            ("ListDialog", lambda: ListDialog(self, "فحص", "فحص", ["عنصر"])),
+            ("TextViewDialog", lambda: TextViewDialog(self, "فحص", "نص")),
+            ("DeviceVolumeDialog", lambda: DeviceVolumeDialog(
+                self, self.device_volume, [], self._announce_volume,
+                diag_path=self.volume_diag_path(), on_route=self._route_to_device)),
+        ]
+        for name, factory in tests:
+            self._engine_log("فحص النوافذ: %s …" % name)
+            try:
+                dialog = factory()
+            except Exception as exc:
+                self._engine_log("فحص النوافذ: %s فشل — %s" % (name, exc))
+                continue
+            try:
+                dialog.close()
+                dialog.deleteLater()
+            except Exception:
+                pass
+            self._engine_log("فحص النوافذ: %s سليم" % name)
+
+    def _volume_startup(self):
+        """عند الإقلاع: التشخيص مكتوب دائماً، والعطل الدائم معلن مرة واحدة."""
+        # عند الإقلاع لا نمسح الأجهزة: يكفي ما يعرفه البرنامج، والمسح الكامل
+        # يحدث عند التشخيص أو عند أول فشل، فلا يتأخر شيء في البداية.
+        path = self._write_volume_diag("بدء التشغيل", scan=False)
+        self._log_environment()
+        if getattr(self.volume, "import_ok", True):
+            return
+        self._volume_problem = "الصوت معطّل: %s" % self._short_volume_reason()
+        self._set_status(self._volume_problem)
+        self._refresh_status()
+        self._speak_volume_failure()
+        self._engine_log("عطل الصوت عند الإقلاع: %s (التشخيص: %s)"
+                         % (self.volume.reason or "بلا سبب", path or "لم يُكتب"))
+
+    def _log_environment(self):
+        """سطر واحد عند الإقلاع يكفي لتشخيص أي بلاغ لاحق."""
+        try:
+            import platform
+
+            version = platform.python_version()
+        except Exception:
+            version = "؟"
+        pycaw = getattr(self.volume, "pycaw_version", "") or "غير مثبتة"
+        try:
+            import comtypes
+
+            comtypes_version = getattr(comtypes, "__version__", "مثبتة")
+        except Exception as exc:
+            comtypes_version = "غير مثبتة (%s)" % exc
+        try:
+            endpoints = len(self.device_volume.devices()) if self.device_volume.available else 0
+        except Exception:
+            endpoints = 0
+        self._engine_log(
+            "البيئة: بايثون %s | pycaw %s | comtypes %s | أجهزة الإخراج النشطة %d | "
+            "مسار الصوت %s"
+            % (
+                version,
+                pycaw,
+                comtypes_version,
+                endpoints,
+                "متاح" if getattr(self.volume, "available", False) else "غير متاح: %s"
+                % (getattr(self.volume, "reason", "") or "بلا سبب"),
+            )
+        )
+
+    def _short_volume_reason(self):
+        """سبب قصير لسطر الحالة: مكتبة ناقصة أو جلسة غير موجودة."""
+        if not getattr(self.volume, "import_ok", True):
+            return "مكتبة pycaw غير مثبتة، والصوت لا يعمل"
+        return (self.volume.reason or "تحكم الصوت غير متاح").split("(")[0].strip()
+
+    def _speak_volume_failure(self):
+        """ينطق سبب العطل مرة واحدة، مع الأمر الذي يصلحه إن كانت المكتبة ناقصة."""
+        if self._volume_warned:
+            return
+        self._volume_warned = True
+        reason = self.volume.reason or "سبب غير معروف"
+        if not getattr(self.volume, "import_ok", True):
+            text = ("تحكم الصوت لا يعمل: مكتبة pycaw غير مثبتة. "
+                    "لتثبيتها اكتب في مجلد البرنامج: python -m pip install pycaw")
+        else:
+            text = "تحكم الصوت لا يعمل: %s" % reason
+        self.bridge.announce.emit(text)
+
+    def _volume_failed(self, note=""):
+        """فشل حقيقي في مسار الصوت: السبب في سطر الحالة، ونطق مرة، وملف تشخيص."""
+        self._last_volume_error = self.volume.reason or "سبب غير معروف"
+        self._volume_problem = "الصوت معطّل: %s" % self._short_volume_reason()
+        self._set_status(self._volume_problem)
+        self._refresh_status()
+        self._speak_volume_failure()
+        self._write_volume_diag(note or "فشل ضبط الصوت")
+
+    def _volume_recovered(self):
+        self._volume_problem = ""
+        self._volume_warned = False
+
+    def _route_to_device(self, name):
+        """يوجّه صوت البرنامج إلى جهاز بعينه من نافذة مستوى الأجهزة."""
+        if not name:
+            return
+        self.engine.device_name = name
+        self.volume.device_hint = name
+        self.cfg["device"] = name
+        save_config(self.cfg)
+        self._engine_log("جهاز الإخراج اختير من نافذة مستوى الأجهزة: %s" % name)
+        self._set_status("جهاز الإخراج: %s" % name)
+        self.bridge.announce.emit("جهاز الإخراج: %s" % name)
+        if self.engine.playing():
+            self.reconnect()
+
+    def _announce_volume(self, text):
+        """إعلان من نافذة مستوى الأجهزة: يُنطق، ويُوثَّق إن كان فشلاً."""
+        self.bridge.announce.emit(text)
+        if text.startswith("تعذر"):
+            self._write_volume_diag("فشل في نافذة مستوى الأجهزة: %s" % text)
 
     # ---------------- الأوامر ----------------
 
@@ -678,12 +1365,18 @@ class RadioWindow(QMainWindow):
         self.act_device = self._action("اختيار جهاز الإخراج…", self.choose_device, "Ctrl+O")
         self.act_buffer = self._action("مدة المخزن المؤقت قبل التشغيل…", self.choose_prebuffer, "Ctrl+T")
         self.act_info = self._action("معلومات المحطة…", self.show_info, "Ctrl+I")
-        self.act_folder = self._action("فتح مجلد التسجيلات", self.open_recordings, "Ctrl+J")
+        self.act_folder = self._action(
+            "فتح مجلد التسجيلات في Explorer", self.open_recordings, "Ctrl+J")
         self.act_vol_up = self._action("رفع الصوت", lambda: self._nudge_volume(5), "Ctrl+Up")
         self.act_vol_down = self._action("خفض الصوت", lambda: self._nudge_volume(-5), "Ctrl+Down")
+        self.act_vol_diag = self._action("تشخيص الصوت", self.volume_diagnostic, "Ctrl+Shift+V")
+        self.act_vol_last_error = self._action(
+            "نطق آخر خطأ في الصوت", self.speak_last_volume_error, "Ctrl+Shift+E")
+        self.act_open_log = self._action("فتح ملف السجل", self.open_log, "Ctrl+Shift+L")
+        self.act_device_volume = self._action(
+            "مستوى الأجهزة", self.open_device_volumes, "Ctrl+Shift+D")
         self.act_reconnect = self._action("إعادة الاتصال بالمحطة", self.reconnect, "F5")
         self.act_log = self._action("عرض السجل", self.show_log, "Ctrl+L")
-        self.act_update = self._action("البحث عن تحديث البرنامج", self.check_updates, "Ctrl+U")
         self.act_help = self._action("مساعدة", self.show_help, "F1")
         self.act_reload = self._action("إعادة تحميل قائمة المحطات", self.reload_stations, "Ctrl+R")
         self.act_quit = self._action("خروج", self.close, "Ctrl+Q")
@@ -693,8 +1386,9 @@ class RadioWindow(QMainWindow):
              self.act_history, self.act_announce],
             [self.act_country, self.act_reload, self.act_filter, self.act_fav_show, self.act_fav_toggle],
             [self.act_device, self.act_buffer, self.act_vol_up, self.act_vol_down,
-             self.act_info, self.act_folder],
-            [self.act_reconnect, self.act_log, self.act_update, self.act_help, self.act_quit],
+             self.act_vol_diag, self.act_vol_last_error, self.act_device_volume,
+             self.act_open_log, self.act_info, self.act_folder],
+            [self.act_reconnect, self.act_log, self.act_help, self.act_quit],
         ]
         flat = []
         for group in groups:
@@ -728,13 +1422,21 @@ class RadioWindow(QMainWindow):
         if view == "favorites":
             self.bridge.stations.emit("favorites", list(self.favorites), "")
             return
+        cached = load_cached_stations(country_code)
+        if cached:
+            # القائمة المحفوظة تظهر قبل أي شبكة: انقطاع الشبكة لا يعني قائمة فارغة.
+            self._on_stations("cache", cached, "")
+            self._set_status("%d محطة محفوظة. أحدّث القائمة الآن…" % len(cached))
+        else:
+            self._set_status("جاري تحميل محطات الدولة…")
+            self.bridge.announce.emit("جاري تحميل المحطات")
         self.loading = True
-        self._set_status("جاري تحميل محطات الدولة…")
-        self.bridge.announce.emit("جاري تحميل المحطات")
 
         def work():
             try:
                 data = fetch_stations(country_code)
+                if data:
+                    save_cached_stations(country_code, data)
                 self.bridge.stations.emit("country", data, "")
             except Exception as exc:
                 self.bridge.stations.emit("country", [], str(exc))
@@ -743,12 +1445,20 @@ class RadioWindow(QMainWindow):
 
     def _on_stations(self, mode, data, error):
         self.loading = False
+        if error:
+            shown = self.list.count()
+            if shown:
+                self._set_status(
+                    "تعذر تحديث القائمة. المحطات المحفوظة معروضة، وCtrl+R يعيد المحاولة.")
+            else:
+                self._set_status(
+                    "تعذر الوصول إلى دليل المحطات. تحقق من اتصال الإنترنت ثم اضغط Ctrl+R. "
+                    "التفاصيل في السجل: %s" % LOG_PATH)
+                self.bridge.announce.emit("تعذر تحميل المحطات، تحقق من الاتصال ثم اضغط Control R")
+            self._engine_log("تعذر تحميل المحطات: %s" % error)
+            return
         self.stations = list(data or [])
         self.list.clear()
-        if error:
-            self._set_status("تعذر تحميل المحطات: %s" % error)
-            self.bridge.announce.emit("تعذر تحميل المحطات")
-            return
         for station in self.stations:
             self.list.addItem(self._item_for(station))
         if self.list.count():
@@ -787,19 +1497,29 @@ class RadioWindow(QMainWindow):
         if not station:
             self.bridge.announce.emit("لا توجد محطة محددة")
             return
+        t0 = time.perf_counter()
         self.engine.play(station)
+        self._set_toggle("starting")
         self.cfg["last_station"] = station
-        save_config(self.cfg)
-        self._set_status("جاري تشغيل %s…" % station["name"])
-        self.bridge.announce.emit("جاري تشغيل %s" % station["name"])
+        self._save_timer.start(800)
+        self._set_status("جارٍ التشغيل: %s…" % station["name"])
+        self.bridge.announce.emit("جارٍ التشغيل: %s" % station["name"])
         self.setWindowTitle("%s — %s" % (APP_NAME, station["name"]))
+        self._notified_title = ""
         self._load_station_played(station)
+        self._engine_log(
+            "الزر: تغيّرت حالته بعد %.0f مللي من الضغط" % ((time.perf_counter() - t0) * 1000)
+        )
 
     def stop_playback(self):
+        t0 = time.perf_counter()
         self.engine.stop()
+        self._set_toggle("idle")
         self.setWindowTitle(APP_NAME)
         self.bridge.announce.emit("تم الإيقاف")
-        self._update_toggle()
+        self._engine_log(
+            "زر الإيقاف: عاد بعد %.0f مللي" % ((time.perf_counter() - t0) * 1000)
+        )
 
     def toggle_playback(self):
         if self.engine.playing():
@@ -807,33 +1527,269 @@ class RadioWindow(QMainWindow):
         else:
             self.play_selected()
 
-    def _update_toggle(self):
-        playing = self.engine.playing()
-        if getattr(self, "_toggle_state", None) == playing:
+    def _set_toggle(self, state):
+        """ثلاث حالات: خامل، جارٍ التشغيل، يعمل. الحالة تتغيّر في نفس الضغطة،
+        فلا يبقى الزر ثابتاً على «تشغيل» ثوانٍ بينما البث يُخزَّن ويفتح جهاز الصوت."""
+        if getattr(self, "_toggle_state", None) == state:
             return
-        self._toggle_state = playing
-        self.btn_toggle.setText("إيقاف" if playing else "تشغيل")
-        if playing:
+        self._toggle_state = state
+        if state == "starting":
+            self.btn_toggle.setText("جارٍ التشغيل…")
+            self.btn_toggle.setAccessibleName("جارٍ التشغيل، اضغط للإيقاف")
+            self.btn_toggle.setAccessibleDescription(
+                "بدأ تحميل المحطة وجهاز الصوت. الضغط يوقف المحاولة. نفس عمل حرف S.")
+        elif state == "playing":
+            self.btn_toggle.setText("إيقاف")
             self.btn_toggle.setAccessibleName("إيقاف الإذاعة")
             self.btn_toggle.setAccessibleDescription("يوقف التشغيل. نفس عمل حرف S.")
         else:
+            self.btn_toggle.setText("تشغيل")
             self.btn_toggle.setAccessibleName("تشغيل المحطة المحددة")
             self.btn_toggle.setAccessibleDescription(
                 "يشغّل المحطة المحددة في القائمة. نفس عمل مفتاح الإدخال.")
 
+    def _update_toggle(self):
+        if not self.engine.playing():
+            self._set_toggle("idle")
+        elif getattr(self, "_toggle_state", None) not in ("starting", "playing"):
+            self._set_toggle("starting")
+
     def _refresh_volume_label(self, value):
-        self.volume_label.setText("الصوت: %d%%" % value)
-        self.volume_label.setAccessibleName("الصوت %d بالمئة" % value)
+        self.volume_label.setText("صوت البرنامج: %d%%" % value)
+        self.volume_label.setAccessibleName("صوت البرنامج %d بالمئة" % value)
 
     def _on_volume_changed(self, value):
         self._refresh_volume_label(value)
         self.cfg["volume"] = int(value)
-        if self.volume.set(value):
-            self._save_timer.start(800)
-        elif not self._volume_warned:
-            self._volume_warned = True
-            self.bridge.announce.emit("تحكم الصوت غير متاح الآن، وسأحاول عند التشغيل")
-            self._engine_log("تحكم الصوت غير متاح: %s" % (self.volume.reason or "غير معروف"))
+        self.volume.device_hint = self.engine.device_name or ""
+        # الضبط على خيط مستقل، والقيم الوسيطة تُستبدل بآخر قيمة.
+        self.volume_setter.post(value)
+        self._save_timer.start(800)
+        return
+
+    def _on_volume_result(self, ok, read_back, reason):
+        """نتيجة الضبط من الخيط المستقل: هنا فقط نحدّث الواجهة."""
+        self.volume.session_level = None if read_back < 0 else read_back
+        if ok:
+            if self._volume_problem:
+                self._volume_recovered()
+                self._refresh_status()
+            return
+        self.volume.reason = reason
+        if not self.engine.playing():
+            # لا بث، فلا جلسة صوت لهذا البرنامج: هذا ليس عطلاً، بل ترتيب العمل.
+            # كان يُسجَّل «تعذر ضبط الصوت» ويُنطق كعطل، وهو ليس عطلاً.
+            self._volume_idle_hint()
+            return
+        if getattr(self, "_volume_attempt", 0) < 3:
+            # الجلسة قد تتأخر لحظة بعد بدء البث: نعيد المحاولة على الخيط المستقل.
+            self._volume_attempt = self._volume_attempt + 1
+            attempt = self._volume_attempt
+            QTimer.singleShot(400 + 600 * attempt, lambda: self._apply_volume_soon(attempt))
+            return
+        self._engine_log("تعذر ضبط الصوت على %d%%: %s"
+                         % (self.volume.level, self.volume.reason or "غير معروف"))
+        self._volume_failed("ضبط الصوت على %d%%" % self.volume.level)
+
+    def _on_volume_ready(self, import_ok, version, reason):
+        """جاهزية مسار الصوت من خيط الضبط: تُسجَّل، وتُنطق مرة إن كانت المكتبة ناقصة."""
+        self._engine_log("مسار الصوت: pycaw %s | %s"
+                         % (version or "غير مثبتة", "متاح" if import_ok else (reason or "غير متاح")))
+        if import_ok:
+            return
+        self.volume.reason = reason
+        self._volume_problem = "الصوت معطّل: %s" % self._short_volume_reason()
+        self._set_status(self._volume_problem)
+        self._refresh_status()
+        self._speak_volume_failure()
+
+    def _volume_idle_hint(self):
+        """ينبّه مرة واحدة أن الصوت يحتاج تشغيلاً أولاً، بلا سجل عطل."""
+        self._engine_log("الصوت: لا جلسة قبل التشغيل، طُلب %d%%" % self.volume.level)
+        self._set_status("شغّل محطة الأول عشان تتحكم في الصوت")
+        if self._volume_warned:
+            return
+        self._volume_warned = True
+        self.bridge.announce.emit("شغّل محطة الأول عشان تتحكم في الصوت")
+
+    def open_device_volumes(self):
+        """النافذة تُفتح دائماً. إن كانت المكتبة ناقصة تقول ذلك في صلبها."""
+        if not self.device_volume.available:
+            message = "مستوى الأجهزة غير متاح: %s" % (self.device_volume.reason or "غير معروف")
+            self._engine_log(message)
+            self.bridge.announce.emit(message)
+            self._volume_failed("فتح نافذة مستوى الأجهزة")
+        dialog = DeviceVolumeDialog(
+            self,
+            self.device_volume,
+            self.saved_device_levels(),
+            self._announce_volume,
+            diag_path=self.volume_diag_path(),
+            on_route=self._route_to_device,
+            on_level=self.remember_device_level,
+            log=self._engine_log,
+        )
+        dialog.exec_()
+        # لا نحفظ مستويات الصفوف كلها عند الإغلاق: صف لم يلمسه يبقى بلا حفظ،
+        # فلا يُفرض عليه مستوى لم يختره. ما حفظه محفوظ أصلاً عند كل ضبط.
+
+    # ---------------- مستويات الأجهزة: ما ضبطه هو بنفسه فقط ----------------
+
+    def saved_device_levels(self):
+        """المستويات التي ضبطها هو في نافذة الأجهزة، ومعرّف كل جهاز واسمه.
+
+        المفتاح هو معرّف الجهاز، فإن تغيّر (إعادة تثبيت تعريف) طابقنا بالاسم.
+        """
+        entries = self.cfg.get("device_levels") or []
+        if isinstance(entries, dict):
+            entries = list(entries.values())
+        clean = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                level = int(round(float(entry.get("level"))))
+            except Exception:
+                continue
+            ident = str(entry.get("id") or "")
+            name = str(entry.get("name") or "")
+            if not ident and not name:
+                continue
+            clean.append({
+                "id": ident, "name": name, "level": max(0, min(100, level)),
+                # بلا اسم = سطر حفظته نسخة قديمة عند الإغلاق لكل صفوف النافذة،
+                # لا مستوى ضبطه هو. لا يُفرض، ويُرقّى عند أول ضبط حقيقي.
+                "legacy": not name,
+            })
+        return clean
+
+    def remember_device_level(self, ident, name, level):
+        """يحفظ مستوى ضبطه هو بيده. لا يُحفظ شيء لجهاز لم يلمسه."""
+        try:
+            level = max(0, min(100, int(round(level))))
+        except Exception:
+            return
+        entries = self.saved_device_levels()
+        kept = [e for e in entries
+                if not ((ident and e["id"] == ident) or (name and e["name"] == name))]
+        kept.append({"id": ident or "", "name": name or "", "level": level})
+        self.cfg["device_levels"] = kept
+        self._engine_log("حفظ مستوى الجهاز: %s = %d%%" % (name or ident, level))
+        self._save_timer.start(400)
+
+    def restore_device_levels(self, reason="بدء التشغيل"):
+        """يعيد إلى ويندوز المستويات المحفوظة، ويقرأ مرتجعها.
+
+        جهاز غير موجود الآن يُترك محفوظاً بلا إنذار. جهاز مستواه في ويندوز
+        مطابق أصلاً لا يُلمس.
+        """
+        entries = self.saved_device_levels()
+        if not entries:
+            return
+        try:
+            backend = devicevolume_mod.DeviceVolume(log=lambda m: self._engine_log(m))
+        except Exception as exc:
+            self._engine_log("تعذر إعادة مستويات الأجهزة: %s" % exc)
+            return
+        if not backend.available:
+            self._engine_log(
+                "مستويات الأجهزة المحفوظة (%d) لم تُعد الآن: %s"
+                % (len(entries), backend.reason or "غير متاح"))
+            return
+        present = dict(backend.devices())
+        by_name = {}
+        for ident, name in present.items():
+            by_name.setdefault((name or "").strip().lower(), ident)
+        restored = same = missing = failed = legacy = 0
+        for entry in entries:
+            if entry.get("legacy"):
+                legacy += 1
+                continue
+            ident = entry["id"] if entry["id"] in present else ""
+            if not ident:
+                ident = by_name.get((entry["name"] or "").strip().lower(), "")
+            if not ident:
+                missing += 1
+                continue
+            now = backend.get_level(ident)
+            if now is None:
+                failed += 1
+                continue
+            if now == entry["level"]:
+                same += 1
+                continue
+            success, actual, err = backend.set_level(ident, entry["level"])
+            if success:
+                restored += 1
+                self._engine_log(
+                    "أُعيد المستوى المحفوظ: %s = %d%% (كان %d%%)"
+                    % (entry["name"] or ident, actual, now))
+            else:
+                failed += 1
+                self._engine_log(
+                    "تعذر إعادة مستوى %s: %s" % (entry["name"] or ident, err))
+        self._engine_log(
+            "مستويات الأجهزة المحفوظة (%s): أُعيد %d، مطابق أصلاً %d، غير موجود %d، "
+            "تعذر %d، من نسخة قديمة %d (لم تُفرض)"
+            % (reason, restored, same, missing, failed, legacy))
+
+    def _restore_levels_async(self):
+        """الإعادة على خيط مستقل: COM لا يُهيَّأ على خيط الواجهة عند الإقلاع."""
+        if not self.saved_device_levels():
+            return
+        if not sys.platform.startswith("win"):
+            return
+
+        def work():
+            try:
+                self.restore_device_levels("بدء التشغيل")
+            except Exception as exc:
+                self._engine_log("تعذر إعادة مستويات الأجهزة: %s" % exc)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def volume_diagnostic(self):
+        """Ctrl+Shift+V: نفس التشخيص، منطوقاً، ومكتوباً في ملف."""
+        path = self._write_volume_diag("تشخيص مطلوب من القائمة")
+        report = self.volume.describe()
+        devices = ""
+        try:
+            devices = self.device_volume.describe()
+        except Exception:
+            devices = ""
+        self._engine_log("تشخيص الصوت: %s" % report)
+        self._set_status(report)
+        spoken = report
+        if devices:
+            spoken = "%s. %s" % (report, devices)
+        if path:
+            spoken = "%s. التشخيص الكامل في ملف: %s" % (spoken, path)
+        self.bridge.announce.emit(spoken)
+
+    def speak_last_volume_error(self):
+        """Ctrl+Shift+E: آخر خطأ في الصوت منطوقاً، بلا بحث في ملف."""
+        text = self._last_volume_error or self.volume.reason or ""
+        if not text:
+            self.bridge.announce.emit("لا يوجد خطأ مسجل في الصوت")
+            self._set_status("لا يوجد خطأ مسجل في الصوت")
+            return
+        self._engine_log("آخر خطأ في الصوت: %s" % text)
+        self._set_status("آخر خطأ في الصوت: %s" % text)
+        self.bridge.announce.emit("آخر خطأ في الصوت: %s" % text)
+
+    def open_log(self):
+        """Ctrl+Shift+L: يفتح ملف السجل في Notepad."""
+        path = LOG_PATH
+        self._engine_log("فتح ملف السجل: %s" % path)
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(path)  # type: ignore[attr-defined]
+            else:
+                self._set_status("ملف السجل: %s" % path)
+        except Exception as exc:
+            self._engine_log("تعذر فتح ملف السجل: %s" % exc)
+            self._set_status("ملف السجل: %s" % path)
+            self.bridge.announce.emit("تعذر فتح السجل، مساره %s" % path)
 
     def _nudge_volume(self, delta):
         value = max(0, min(100, self.volume_slider.value() + delta))
@@ -841,9 +1797,18 @@ class RadioWindow(QMainWindow):
         self.bridge.announce.emit("الصوت %d بالمئة" % value)
 
     def _on_audio_started(self):
-        if self.volume.refresh():
-            self.volume.apply()
-            self._volume_warned = False
+        self._set_toggle("playing")
+        self.volume.device_hint = self.engine.device_name or ""
+        self._apply_volume_soon(0)
+
+    def _apply_volume_soon(self, attempt=0):
+        """يطلب ضبط الصوت على الخيط المستقل بعد بدء البث.
+
+        المحاولات تُدار من نتيجة الضبط (volume_result)، لا بحلقة تنتظر على خيط
+        الواجهة، فلا تتجمد النافذة إن تأخرت الجلسة.
+        """
+        self._volume_attempt = attempt
+        self.volume_setter.post(self.volume.level)
 
     def reconnect(self):
         station = self.engine.station or self.current_station()
@@ -857,10 +1822,23 @@ class RadioWindow(QMainWindow):
 
     def toggle_record(self):
         if self.engine.recording():
-            path = self.engine.stop_recording()
+            path = self.engine.stop_recording() or ""
+            duration = 0.0
+            if self.recording_started:
+                duration = max(0.0, time.time() - self.recording_started)
+            self.recording_started = None
+            size = 0
+            try:
+                if path and os.path.exists(path):
+                    size = os.path.getsize(path)
+            except Exception:
+                size = 0
             self.bridge.announce.emit("تم إيقاف التسجيل")
-            self._set_status("تم حفظ التسجيل: %s" % (path or ""))
-            self._engine_log("أُوقف التسجيل: %s" % path)
+            self._set_status("تم حفظ التسجيل: %s" % path)
+            # من السجل وحده: أين الملف، وكم دام، وكم حجمه.
+            self._engine_log(
+                "انتهى التسجيل: %s | المدة %.1f ثانية | الحجم %d بايت"
+                % (path or "بلا مسار", duration, size))
             return
         if not self.engine.playing():
             self.bridge.announce.emit("شغّل محطة أولاً")
@@ -873,19 +1851,27 @@ class RadioWindow(QMainWindow):
         stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
         path = os.path.join(recordings_dir(), "%s_%s.%s" % (name[:60], stamp, ext))
         if self.engine.start_recording(path):
+            self.recording_started = time.time()
             self.bridge.announce.emit("بدأ التسجيل")
             self._set_status("جاري التسجيل: %s" % os.path.basename(path))
+            self._engine_log("بدأ التسجيل: %s" % path)
         else:
             self.bridge.announce.emit("تعذر بدء التسجيل")
             self._set_status("تعذر إنشاء ملف التسجيل")
 
     def open_recordings(self):
+        """فتح مجلد التسجيلات في Explorer، بلا ماوس وبلا بحث."""
         path = recordings_dir()
+        self._engine_log("فتح مجلد التسجيلات: %s" % path)
         try:
-            os.startfile(path)  # type: ignore[attr-defined]
+            if sys.platform.startswith("win"):
+                os.startfile(path)  # type: ignore[attr-defined]
+            else:
+                self._set_status("مجلد التسجيلات: %s" % path)
         except Exception as exc:
             self._engine_log("تعذر فتح المجلد: %s" % exc)
             self._set_status("مجلد التسجيلات: %s" % path)
+            self.bridge.announce.emit("تعذر فتح المجلد، مساره %s" % path)
 
     # ---------------- الاختيارات ----------------
 
@@ -940,18 +1926,40 @@ class RadioWindow(QMainWindow):
             self._set_status("تعذر قراءة أجهزة الإخراج: %s" % error)
             self.bridge.announce.emit("تعذر قراءة أجهزة الإخراج")
             return
-        rows = [("", "الجهاز الافتراضي في النظام")] + [(n, n) for n in names]
+        rows = [("", "الجهاز الافتراضي في النظام")]
+        states = {}
+        endpoints = []
+        try:
+            if self.device_volume.available:
+                endpoints = self.device_volume.render_endpoints()
+        except Exception as exc:
+            self._engine_log("تعذر قراءة كل أجهزة الإخراج: %s" % exc)
+        if endpoints:
+            # كل نقاط الإخراج، ومنها Voicemeeter وVB-Cable، والمعطّلة معلَّمة لا مخفية.
+            for _ident, name, state in endpoints:
+                if name in states:
+                    continue
+                states[name] = state
+                rows.append((name, name if state == "نشط" else "%s — %s" % (name, state)))
+        else:
+            rows.extend((n, n) for n in names)
         dialog = PickDialog(self, "جهاز الإخراج", "اختر جهاز الإخراج ثم Enter", rows, self.engine.device_name or "")
         if dialog.exec_() == QDialog.Accepted:
             name = dialog.selected_key()
             if name is None:
                 return
             self.engine.device_name = name or ""
+            self.volume.device_hint = self.engine.device_name
             self.cfg["device"] = self.engine.device_name
             save_config(self.cfg)
             label = name or "الجهاز الافتراضي"
             self.bridge.announce.emit("جهاز الإخراج: %s" % label)
             self._set_status("جهاز الإخراج: %s" % label)
+            state = states.get(name)
+            if state and state != "نشط":
+                self._engine_log("جهاز الإخراج المختار %s حالته في ويندوز: %s" % (name, state))
+                self.bridge.announce.emit(
+                    "تنبيه: «%s» %s في ويندوز، فلن يخرج منه صوت حتى تفعّله" % (name, state))
             if self.engine.playing():
                 self.reconnect()
 
@@ -1102,79 +2110,6 @@ class RadioWindow(QMainWindow):
         text = "\n".join(self.log_lines) or "السجل فارغ"
         TextViewDialog(self, "السجل", text).exec_()
 
-    # ---------------- التحديث ----------------
-
-    def _announce(self, text):
-        self.bridge.announce.emit(text)
-        self.bridge.status.emit(text)
-
-    def check_updates(self):
-        self._announce("أبحث عن تحديث…")
-        self._update_check(manual=True)
-
-    def _update_check(self, manual=False):
-        """يقرأ آخر إصدار من GitHub. مع manual=True يثبّت، وبدونه يعلن فقط."""
-
-        def work():
-            try:
-                info = updater.latest_release()
-            except Exception as exc:
-                log("تعذر البحث عن تحديث: %s" % exc)
-                if manual:
-                    self.bridge.announce.emit("تعذر البحث عن تحديث. تحقق من الاتصال.")
-                return
-            self.cfg["last_update_check"] = time.time()
-            save_config(self.cfg)
-            version = info.get("version") or ""
-            if not updater.is_newer(version, APP_VERSION):
-                if manual:
-                    self.bridge.announce.emit("أنت على آخر إصدار: %s" % APP_VERSION)
-                return
-            log("يوجد تحديث: %s" % version)
-            if manual:
-                self._install_update(info)
-            else:
-                self.bridge.announce.emit("يوجد تحديث %s. اضغط Ctrl+U لتثبيته." % version)
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def _install_update(self, info):
-        asset = info.get("code") or {}
-        url = asset.get("browser_download_url") or ""
-        if not url:
-            self.bridge.announce.emit("هذا الإصدار يحتاج نسخة كاملة. نزّلها من صفحة الإصدارات.")
-            return
-        size_kb = max(1, int((asset.get("size") or 0) / 1024))
-        self.bridge.announce.emit("أنزّل التحديث، حجمه %d كيلوبايت." % size_kb)
-
-        def work():
-            path = ""
-            try:
-                path = updater.download(url)
-                version = updater.apply_code_zip(path)
-            except Exception as exc:
-                log("تعذر التحديث: %s" % exc)
-                self.bridge.announce.emit("تعذر التحديث: %s" % exc)
-                return
-            finally:
-                if path:
-                    try:
-                        os.remove(path)
-                    except Exception:
-                        pass
-            log("تم تحديث الكود إلى %s" % version)
-            self.bridge.announce.emit("تم تحديث الكود إلى %s. أعيد التشغيل الآن." % version)
-            time.sleep(2.5)
-            if updater.restart():
-                self.bridge.restart_requested.emit()
-            else:
-                self.bridge.announce.emit("أغلق البرنامج وافتحه من جديد لتشغيل التحديث.")
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def _restart_now(self):
-        self.close()
-
     def show_help(self):
         text = (
             "كيف تستخدم راديو التنين\n\n"
@@ -1189,9 +2124,12 @@ class RadioWindow(QMainWindow):
             "تتنقل فيها بالأسهم.\n"
             "7. البرنامج يعلن اسم الأغنية عند تغيّرها بصوت NVDA. لإيقاف هذا الإعلان أو تشغيله: Alt+A.\n"
             "8. إذا تقطّع الصوت: زد مدة المخزن المؤقت من قائمة السياق، أو اضغط F5 لإعادة الاتصال.\n"
-            "9. كل الأوامر موجودة في قائمة السياق، ومفتاحها معروض بجانب اسمها.\n"
-            "10. لتحديث البرنامج دون تنزيل نسخة كاملة: Ctrl+U. ينزل الكود الجديد وحده ويعيد التشغيل.\n"
-            "10. للتنقل بين القائمة وسطر الحالة استخدم Tab، لكنك لا تحتاج ذلك: كل الأوامر في قائمة السياق.\n"
+            "9. الصوت: بعد الزر منزلق «صوت البرنامج». انتقل إليه بزر Tab ثم ارفعه أو اخفضه بالأسهم، وHome وEnd للأقصى والأدنى. ومن أي مكان: Ctrl+Up وCtrl+Down.\n"
+            "10. مستوى الجهاز نفسه (كل ما يُسمع من الجهاز) من زر «مستوى الأجهزة» أو Ctrl+Shift+D.\n"
+            "11. إذا لم يعمل الصوت: Ctrl+Shift+V يقول السبب بصوت NVDA ويكتب تشخيصاً كاملاً في %APPDATA%\\RadioDragon\\volume-diag.txt. وإن قال إن مكتبة pycaw غير مثبتة، اكتب في مجلد البرنامج: python -m pip install pycaw ثم أعد التشغيل.\n"
+            "12. سجل البرنامج في %APPDATA%\\RadioDragon\\app.log: Ctrl+Shift+L يفتحه في Notepad، وCtrl+Shift+E ينطق آخر خطأ في الصوت.\n"
+            "13. كل الأوامر موجودة في قائمة السياق، ومفتاحها معروض بجانب اسمها.\n"
+            "14. للتنقل بين القائمة وسطر الحالة استخدم Tab، لكنك لا تحتاج ذلك: كل الأوامر في قائمة السياق.\n"
         )
         TextViewDialog(self, "مساعدة", text).exec_()
 
@@ -1207,6 +2145,8 @@ class RadioWindow(QMainWindow):
 
     def _on_status(self, text):
         self.last_status = text
+        if text == "متوقف":
+            self._set_toggle("idle")
         important = (text.startswith("يعمل:") or text.startswith("تعذر")
                      or "انقطع" in text or "عاد الاتصال" in text
                      or "إعادة بناء" in text)
@@ -1233,6 +2173,7 @@ class RadioWindow(QMainWindow):
                         self.history.pop(old, None)
                 self.cfg["history"] = self.history
                 save_config(self.cfg)
+        self._notify_track(text)
         if self.announce_titles and time.time() - self._last_title_announce > 20:
             self._last_title_announce = time.time()
             self.bridge.announce.emit("الآن: %s" % text)
@@ -1257,14 +2198,22 @@ class RadioWindow(QMainWindow):
                 extra.append("تسجيل جارٍ")
             if self.engine.reconnects:
                 extra.append("إعادة اتصال: %d" % self.engine.reconnects)
+            if self._volume_problem:
+                extra.append(self._volume_problem)
             if extra:
                 lines.append(" · ".join(extra))
         else:
             lines.append(self.last_status or "متوقف")
+            if self._volume_problem:
+                lines.append(self._volume_problem)
         self._write_status("\n".join(line for line in lines if line))
         self._update_toggle()
 
     def closeEvent(self, event):
+        try:
+            self.volume_setter.stop()
+        except Exception:
+            pass
         try:
             self.engine.stop()
         except Exception:
@@ -1274,9 +2223,59 @@ class RadioWindow(QMainWindow):
         super().closeEvent(event)
 
 
+def install_qt_message_filter():
+    """يكتم ضجيج Qt غير المؤثر ويحوّل الباقي إلى السجل بدل الشاشة.
+
+    رسالة «QFontDatabase: Cannot find font directory … Qt no longer ships fonts»
+    تتكرر عشرات المرات وهي لا تعني عطلاً في البرنامج. من يقرأ الشاشة بقارئ
+    شاشة يظنها عطلاً، ومن يرسل السجل يملؤه بها. تُسجّل مرة واحدة، وما عداها يُسجّل كما هو.
+    """
+    try:
+        from PyQt5.QtCore import qInstallMessageHandler
+    except Exception:
+        return
+    seen = set()
+
+    def handler(mode, context, message):
+        text = str(message or "")
+        if ("QFontDatabase" in text or "no longer ships fonts" in text
+                or "Cannot find font directory" in text):
+            if "fonts" in seen:
+                return
+            seen.add("fonts")
+            log("ملاحظة Qt غير مؤثرة (لن تتكرر في هذا التشغيل): %s" % text)
+            return
+        log("Qt: %s" % text)
+
+    qInstallMessageHandler(handler)
+
+
+def install_thread_excepthook():
+    """عطل في خيط لا يُطبع ولا يُسجَّل كان يقتل البرنامج بصمت."""
+
+    def hook(args):
+        try:
+            log("عطل في خيط %s: %s" % (
+                getattr(args.thread, "name", "؟"),
+                "".join(traceback.format_exception(
+                    args.exc_type, args.exc_value, args.exc_traceback))))
+        except Exception:
+            pass
+
+    try:
+        threading.excepthook = hook
+    except Exception:
+        pass
+
+
 def main():
     setup_logging()
     log_environment()
+    install_qt_message_filter()
+    install_thread_excepthook()
+    import atexit
+
+    atexit.register(lambda: log("انتهى البرنامج (خروج عادي)"))
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
@@ -1284,18 +2283,48 @@ def main():
     font = QFont("Segoe UI", 11)
     app.setFont(font)
 
-    if sys.excepthook is sys.__excepthook__:
+    def hook(exc_type, exc_value, exc_tb):
+        import traceback
+        text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        log("خطأ غير متوقع: %s" % text)
+        try:
+            QMessageBox.critical(None, "خطأ", "حدث خطأ:\n%s" % exc_value)
+        except Exception:
+            pass
+
+    sys.excepthook = hook
+    # في الـ exe وحده: سجل الأعطال بجانب الملف، كما كان قبل هذا التغيير.
+    # (يُركَّب بعد hook لأن crashlog يضع معالجه بنفسه.)
+    if getattr(sys, "frozen", False):
         try:
             import crashlog
 
             crashlog.install()
         except Exception:
             pass
+    try:
+        window = RadioWindow()
+    except BaseException:
+        import traceback
 
-    window = RadioWindow()
+        detail = traceback.format_exc()
+        log("فشل بناء النافذة: %s" % detail)
+        try:
+            QMessageBox.critical(
+                None,
+                "تعذر تشغيل راديو التنين",
+                "توقف البرنامج قبل أن تظهر نافذته.\n\n%s\n\nالسجل: %s"
+                % ("\n".join(detail.strip().splitlines()[-8:]), LOG_PATH),
+            )
+        except Exception:
+            pass
+        return 1
     window.show()
-    return app.exec_()
+    # مرجع صريح: نافذة بلا مرجع قد تُجمع فيخرج البرنامج بلا رسالة.
+    app.window = window
+    log("النافذة ظاهرة، بدأت حلقة الأحداث")
+    sys.exit(app.exec_())
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
