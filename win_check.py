@@ -1784,6 +1784,104 @@ def buffer_tests():
         "الإحصاءات تحمل السرعة والمخزن والهدف والحالة", str(seen[-1]) if seen else "لا شيء")
 
 
+# ---------------------------------------------------------------- معاودات الإقلاع
+
+def early_callback_tests():
+    head("معاودات مبكرة: النافذة تُبنى، وكل إشارة تُطلق قبل أي تشغيل، بلا خاصية ناقصة")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt5.QtWidgets import QApplication
+
+    import radio_dragon
+
+    radio_dragon.install_qt_message_filter()
+    app = QApplication.instance() or QApplication([])
+    window = radio_dragon.RadioWindow()
+
+    # العطل الذي وصل المستخدم: خاصية تُقرأ قبل أن تُكتب.
+    for name in ("_volume_attempt", "_last_logged_status", "_toggle_state",
+                 "_notified_title", "_volume_warned", "_volume_problem",
+                 "_last_volume_error", "_last_title_announce"):
+        (ok if hasattr(window, name) else fail)(
+            "الخاصية %s موجودة بعد البناء" % name)
+
+    class PlayingEngine:
+        station = {"name": "فحص"}
+        reconnects = 2
+        device_name = ""
+
+        def playing(self):
+            return True
+
+        def recording(self):
+            return False
+
+        def stop(self):
+            pass
+
+        def devices(self):
+            return []
+
+    window.engine = PlayingEngine()
+
+    station = {"name": "محطة فحص", "url": "http://example/x.mp3",
+               "url_resolved": "http://example/x.mp3", "codec": "mp3", "bitrate": 128}
+    calls = [
+        ("status", ("متوقف",)),
+        ("status", ("يعمل: محطة فحص",)),
+        ("stats", (0, 0, 0, "")),
+        ("stats", (128, 3, 6, "قليل")),
+        ("now_playing", ("عنوان تجريبي",)),
+        ("stations", ("country", [], "")),
+        ("stations", ("country", [station], "")),
+        ("countries", ([], "خطأ شبكة")),
+        ("devices", ([], "لا أجهزة")),
+        ("played", (station,)),
+        ("audio_started", ()),
+        ("announce", ("نص",)),
+        ("logline", ("سطر",)),
+        ("volume_ready", (False, "", "pycaw غير مثبتة")),
+        ("volume_ready", (True, "1.0", "")),
+        # هذا بالضبط ما أسقط البرنامج عند المستخدم: نتيجة صوت بلا محاولة سابقة
+        ("volume_result", (False, 50, "لا جلسة صوت")),
+        ("volume_result", (True, 50, "")),
+        ("volume_result", (False, 50, "لا جلسة صوت")),
+        ("volume_result", (False, 50, "لا جلسة صوت")),
+        ("volume_result", (False, 50, "لا جلسة صوت")),
+    ]
+    broken = []
+    for name, args in calls:
+        try:
+            getattr(window.bridge, name).emit(*args)
+            app.processEvents()
+        except Exception as exc:
+            broken.append("%s%s: %s: %s" % (name, args[:1], exc.__class__.__name__, exc))
+    (ok if not broken else fail)("كل الإشارات المبكرة تعمل", "؛ ".join(broken[:3]))
+
+    for method, args in (
+        ("_update_toggle", ()),
+        ("_refresh_status", ()),
+        ("_set_toggle", ("idle",)),
+        ("_set_toggle", ("playing",)),
+        ("_log_status_change", ("حالة",)),
+        ("_engine_log", ("سطر فحص",)),
+        ("_volume_idle_hint", ()),
+        ("_announce_volume", ("نص",)),
+    ):
+        try:
+            getattr(window, method)(*args)
+            app.processEvents()
+        except Exception as exc:
+            broken.append("%s: %s: %s" % (method, exc.__class__.__name__, exc))
+    (ok if not broken else fail)("معاودات الحالة تعمل قبل أي تشغيل", "؛ ".join(broken[:3]))
+
+    # أربع محاولات صوت متتالية لا تُسقط شيئاً: العدّاد يزيد ثم يتوقف.
+    (ok if window._volume_attempt >= 3 else fail)(
+        "عدّاد محاولات الصوت يعمل", str(window._volume_attempt))
+
+    window.close()
+    app.processEvents()
+
+
 # ---------------------------------------------------------------- الإقلاع
 
 def startup_tests():
@@ -2263,6 +2361,7 @@ def _run_all():
         notify_record_tests()
         device_levels_tests()
         buffer_tests()
+        early_callback_tests()
         perf_tests()
     except Exception:
         fail("فحص الواجهة", traceback.format_exc(limit=3))
