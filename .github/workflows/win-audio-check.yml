@@ -60,19 +60,22 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: |
           $ErrorActionPreference = 'Continue'
-          cmd /c "python win_check.py > win-check.log 2>&1"
-          $code = $LASTEXITCODE
+          $p = Start-Process -FilePath 'python' -ArgumentList 'win_check.py' -NoNewWindow -PassThru -Wait `
+            -RedirectStandardOutput 'win-check.log' -RedirectStandardError 'win-check.err'
+          $code = $p.ExitCode
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### نتيجة فحص ويندوز"
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "exit code: $code"
-          if (Test-Path win-check.log) {
-            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```'
-            Get-Content win-check.log -Tail 150 -ErrorAction SilentlyContinue |
-              Add-Content -Path $env:GITHUB_STEP_SUMMARY
-            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```'
-          } else {
-            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "لا ملف سجل"
+          foreach ($f in @('win-check-report.txt', 'win-check.log', 'win-check.err')) {
+            if (Test-Path $f) {
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "#### $f"
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```'
+              Get-Content $f -Tail 120 -ErrorAction SilentlyContinue |
+                Add-Content -Path $env:GITHUB_STEP_SUMMARY
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```'
+            } else {
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "#### $f : غير موجود"
+            }
           }
-          if (Test-Path win-check.log) { Get-Content win-check.log -Tail 150 }
           exit $code
 
       - name: Upload check report
