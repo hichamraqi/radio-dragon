@@ -2459,4 +2459,20 @@ def _run_all():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # تنظيف Qt على منصة offscreen في ويندوز كان ينهي العملية بـ 0xC0000409
+    # بعد أن يكون الحكم قد صدر وكُتب التقرير، فيبدو الفحص فاشلاً وهو ناجح.
+    # نغلق النوافذ صراحةً، ثم نخرج بالرمز المحسوب بلا انتظار تنظيف قد ينهار.
+    try:
+        from PyQt5.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app is not None:
+            app.closeAllWindows()
+            app.processEvents()
+    except Exception:
+        pass
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
