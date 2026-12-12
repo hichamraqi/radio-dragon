@@ -38,6 +38,16 @@ def log_paths():
     ]
 
 
+def faulthandler_path():
+    """ملف الأعطال القوية (access violation) وحده.
+
+    فتح ملف العطل العادي مسبقاً لتفعيل faulthandler كان يُنشئ ملف عطل فارغاً
+    عند كل إقلاع سليم، فيبدو كأن البرنامج انهار وهو سليم. هنا ملف منفصل:
+    ملفا العطل لا يُنشآن إلا عند عطل حقيقي.
+    """
+    return os.path.join(appdata_dir(), "faulthandler.log")
+
+
 def _trim(path):
     try:
         if os.path.getsize(path) > MAX_LOG_BYTES:
@@ -129,13 +139,8 @@ def install():
     try:
         import faulthandler
 
-        for path in log_paths():
-            try:
-                fh = open(path, "a", encoding="utf-8")
-                faulthandler.enable(file=fh, all_threads=True)
-                break
-            except Exception:
-                continue
+        fh = open(faulthandler_path(), "a", encoding="utf-8")
+        faulthandler.enable(file=fh, all_threads=True)
     except Exception:
         pass
 
