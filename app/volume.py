@@ -41,6 +41,9 @@ HRESULTS = {
 }
 
 
+VOLUME_WAITING = "بانتظار جهاز التشغيل"
+
+
 def _hresult(exc):
     """كود ويندوز من الاستثناء، إن كان فيه كود."""
     values = [getattr(exc, "hresult", None)]
@@ -152,6 +155,10 @@ class VolumeControl:
         # لا جلسة للبرنامج على الجهاز المختار: نضبط مستوى الجهاز نفسه بدلاً منها.
         self.device_fallback = False
         self.device_fallback_name = ""
+        # لا جلسة ولا جهاز معلن بعد: لا نرفض ولا نضبط جهازاً آخر، بل ننتظر
+        # جهاز التشغيل ونضبطه حين يصل. الرفض كان يترك المستخدم بلا صوت.
+        self.deferred = False
+        self._defer_logged = False
         self._pid = os.getpid()
         self._ctl = None
         self._session_id = ""
@@ -719,8 +726,12 @@ class VolumeControl:
 
     def set_opened_device(self, name, device_id=""):
         """يسجّل الجهاز الذي فتحه المحرّك فعلاً، لا الذي طُلب فقط."""
-        self.opened_device_name = (name or "").strip()
-        self.opened_device_id = str(device_id or "").strip()
+        name = (name or "").strip()
+        device_id = str(device_id or "").strip()
+        if name != self.opened_device_name or device_id != self.opened_device_id:
+            self._defer_logged = False
+        self.opened_device_name = name
+        self.opened_device_id = device_id
 
     @staticmethod
     def _norm_device(text):
@@ -798,6 +809,23 @@ class VolumeControl:
             return False
         chosen, why = self._match_opened_device(devices)
         if chosen is None:
+            if not (self.opened_device_name or self.opened_device_id):
+                # الجهاز لم يُعلن بعد: ننتظر ولا نلمس أي جهاز آخر.
+                self.deferred = True
+                self.reason = VOLUME_WAITING
+                self.last_attempt = {
+                    "ok": False,
+                    "level": max(0, min(100, int(round(target * 100)))),
+                    "read_back": None,
+                    "attempt": self.attempts,
+                    "reason": VOLUME_WAITING,
+                    "device": "",
+                    "session": "device",
+                }
+                if not self._defer_logged:
+                    self._defer_logged = True
+                    self.log("الصوت: لا جلسة للبرنامج بعد، بانتظار جهاز التشغيل لأضبطه")
+                return False
             self.available = False
             self.device_fallback = False
             self.reason = why
