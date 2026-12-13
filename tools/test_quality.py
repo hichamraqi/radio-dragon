@@ -66,6 +66,18 @@ mixed = [st("X 64k", "http://x/ogg", 64, codec="OGG"), st("X 64k", "http://x/mp3
 chosen, _ = re_mod.pick_quality(mixed[0], mixed, 64)
 check("mp3 preferred at the same bitrate", chosen["url_resolved"] == "http://x/mp3", chosen["url_resolved"])
 
+# 6ب) الحد الأدنى 8: لا شيء تحته، وما دونه يُقرأ كأنه 8
+check("أقل جودة مسموحة 8 كيلوبت", re_mod.QUALITY_MIN == 8, str(re_mod.QUALITY_MIN))
+low = [st("Low 8k", "http://l/8", 8), st("Low 16k", "http://l/16", 16)]
+chosen, note = re_mod.pick_quality(low[1], low, 2)
+check("طلب 2 كيلوبت يُقرأ 8 ولا ينزل تحت المتاح",
+      chosen["url_resolved"] == "http://l/8", chosen["url_resolved"] + " | " + note)
+chosen, note = re_mod.pick_quality(low[1], low, 8)
+check("طلب 8 يختار نسخة 8", chosen["url_resolved"] == "http://l/8", chosen["url_resolved"])
+high_only = [st("Only 128k", "http://h/128", 128)]
+chosen, note = re_mod.pick_quality(high_only[0], high_only, 8)
+check("طلب 8 على محطة 128 فقط يبقى عليها ويُعلن", chosen["url_resolved"] == "http://h/128" and "128" in note, note)
+
 # 7) الروابط البديلة: بلا الرابط الحالي، الأقرب سرعةً أولاً، وبلا تكرار
 alts = re_mod.alternate_urls(GROUP[0], GROUP + [st("Radio Dragon 128k", "http://a/128", 128)])
 check("alternates exclude the current url", "http://a/128" not in alts, str(alts))
