@@ -7,6 +7,7 @@
 النتيجة تُطبع بالعربية والإنجليزية، وتُخرج رمز 1 عند أي فشل حقيقي.
 """
 
+import json
 import math
 import os
 import struct
@@ -25,6 +26,9 @@ for _path in (HERE, os.path.join(HERE, "app")):
 
 FAILURES = []
 SKIPS = []
+# هل في هذا الجهاز مخرج صوت؟ يُقاس في عملية منفصلة، لأن pycaw على جهاز بلا
+# مخرج صوت ينهي العملية بـ 0xC0000409، وهو انهيار أصلي لا يلتقطه try/except.
+HAS_AUDIO = True
 HIGHLIGHTS = []
 PYCAW_VERSION = ""
 
@@ -80,6 +84,34 @@ class _FileOnly(object):
 
     def isatty(self):
         return False
+
+
+def audio_endpoint_count():
+    """عدد مخارج الصوت، مقيساً في عملية منفصلة.
+
+    السيرفر الذي يشغّل الفحص قد لا يملك جهاز صوت، وpycaw هناك يقتل العملية
+    بانهيار أصلي (0xC0000409) قبل أن يُكتب الحكم. نقيس في طفل: إن انهار أو
+    أعاد صفراً، نسجّل تخطياً صريحاً ونكمل بقية الفحوص بدل أن نموت بلا نتيجة.
+    """
+    code = (
+        "import json\n"
+        "try:\n"
+        "    from pycaw.pycaw import AudioUtilities\n"
+        "    print(json.dumps({'n': len(AudioUtilities.GetAllDevices())}))\n"
+        "except Exception as exc:\n"
+        "    print(json.dumps({'n': 0, 'err': str(exc)}))\n"
+    )
+    try:
+        import subprocess
+
+        out = subprocess.run([sys.executable, "-c", code], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=90)
+        text = (out.stdout or b"").decode("utf-8", "replace").strip().splitlines()
+        if out.returncode == 0 and text:
+            return int(json.loads(text[-1]).get("n") or 0)
+    except Exception:
+        pass
+    return 0
 
 
 def head(text):
@@ -2189,6 +2221,10 @@ def early_callback_tests():
     ]
     broken = []
     for name, args in calls:
+        if not HAS_AUDIO and name in ("audio_started", "volume_result"):
+            # بلا مخرج صوت يلمس pycaw جهازاً غير موجود فينهار كل الفحص.
+            print("تخطٍّ: إشارة %s بلا مخرج صوت" % name, flush=True)
+            continue
         # أثر لكل إشارة: لو انهارت العملية على ويندوز في المنتصف، فآخر سطر
         # في التقرير يسمّي الإشارة التي انهارت عندها، بدل تخمين الموضع.
         print("إشارة: %s%s" % (name, args[:1]), flush=True)
@@ -2668,6 +2704,13 @@ def _run_all():
     is_windows = env_report()
     import volume as volume_mod
 
+    global HAS_AUDIO
+    if is_windows:
+        HAS_AUDIO = audio_endpoint_count() > 0
+        if not HAS_AUDIO:
+            skip("فحوص الصوت الحقيقية على هذا الجهاز",
+                 "لا مخرج صوت هنا؛ تُفحص على جهاز المستخدم بأمر python win_check.py")
+
     if is_windows:
         pycaw_surface()
         if render_endpoint_exists():
@@ -2710,6 +2753,8 @@ def _run_all():
 
     # لقطة كاملة للأجهزة والجلسات داخل التقرير نفسه
     try:
+        if not HAS_AUDIO:
+            raise RuntimeError("لا مخرج صوت على هذا الجهاز")
         control = volume_mod.VolumeControl(log=lambda m: None)
         print("\n=== لقطة الأجهزة والجلسات ===", flush=True)
         print(volume_mod.diagnostics_text(control, None, "win_check"), flush=True)
