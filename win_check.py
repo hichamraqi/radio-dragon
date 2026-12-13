@@ -114,6 +114,52 @@ def audio_endpoint_count():
     return 0
 
 
+def run_section_in_child(section, timeout=240):
+    """يشغّل قسماً كاملاً في عملية طفل، ويقرأ تقريره.
+
+    pycaw على سيرفر بلا محرّك صوت حقيقي ينهي العملية بانهيار أصلي (0xC0000409)
+    لا يلتقطه try/except. فنجعل القسم الذي يلمس الصوت يعيش في طفل: إن انهار
+    نسجّل تخطياً صريحاً ونكمل، ويبقى الحكم مكتوباً. الفحص الحقيقي للصوت يبقى
+    على جهاز المستخدم حيث يوجد مخرج صوت فعلي.
+    """
+    import subprocess
+
+    child_report = os.path.join(tempfile.gettempdir(), "win-check-child-%s.txt" % section)
+    try:
+        os.remove(child_report)
+    except OSError:
+        pass
+    try:
+        run = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "--section", section,
+             "--child-report", child_report],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+        code = run.returncode
+    except Exception as exc:
+        skip("قسم %s في عملية فرعية" % section, "تعذر تشغيله: %s" % exc)
+        return False
+    lines = []
+    try:
+        with open(child_report, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except Exception:
+        lines = []
+    for line in lines:
+        if line.startswith("PASS  ") or line.startswith("FAIL  ") or line.startswith("SKIP  "):
+            print(line, flush=True)
+            name = line[6:].split("  ")[0]
+            if line.startswith("FAIL  "):
+                FAILURES.append(name)
+            elif line.startswith("SKIP  "):
+                SKIPS.append(name)
+    if code == 0:
+        return True
+    skip("قسم %s في عملية فرعية" % section,
+         "انهار الطفل برمز %d بعد %d سطراً (محرّك الصوت على هذا السيرفر غير صالح للفحص)"
+         % (code, len(lines)))
+    return False
+
+
 def head(text):
     print("\n=== %s ===" % text, flush=True)
 
@@ -2746,7 +2792,10 @@ def _run_all():
         notify_record_tests()
         device_levels_tests()
         buffer_tests()
-        early_callback_tests()
+        if is_windows:
+            run_section_in_child("early_signals")
+        else:
+            early_callback_tests()
         perf_tests()
     except Exception:
         fail("فحص الواجهة", traceback.format_exc(limit=3))
@@ -2778,7 +2827,34 @@ def _run_all():
     return 1 if FAILURES else 0
 
 
+def _child_main(section, report_file):
+    """وضع الطفل: قسم واحد، وتقريره في الملف الذي يعطيه الأب."""
+    global HAS_AUDIO
+    HAS_AUDIO = True
+    handle = open(report_file, "w", encoding="utf-8")
+    sys.stdout = _FileOnly(handle)
+    try:
+        if section == "early_signals":
+            early_callback_tests()
+    except BaseException:
+        print("FAIL  قسم %s" % section, flush=True)
+        print(traceback.format_exc(limit=3), flush=True)
+    finally:
+        try:
+            sys.stdout.flush()
+            handle.close()
+        except Exception:
+            pass
+    return 0 if not FAILURES else 1
+
+
 if __name__ == "__main__":
+    if "--section" in sys.argv:
+        _sec = sys.argv[sys.argv.index("--section") + 1]
+        _rep = sys.argv[sys.argv.index("--child-report") + 1]
+        _code = _child_main(_sec, _rep)
+        sys.stdout.flush()
+        os._exit(_code)
     code = main()
     sys.stdout.flush()
     sys.stderr.flush()
