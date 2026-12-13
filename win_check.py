@@ -942,6 +942,116 @@ def ui_tests():
     result = control._device_fallback(0.35, True)
     (ok if result is False else fail)("بلا جهاز مفتوح: لا كتابة إطلاقاً", str(result))
 
+    # ---- لقطة المحطات من المستودع ----
+    (ok if radio_dragon.snapshot_url("MA").endswith("/stations/MA.json") else fail)(
+        "عنوان لقطة الدولة", radio_dragon.snapshot_url("MA"))
+    sample = [{"name": "من اللقطة", "url_resolved": "http://x/s1.mp3", "codec": "mp3"}]
+    real_snap = radio_dragon.fetch_snapshot_stations
+    real_api = radio_dragon.api_get
+    try:
+        radio_dragon.fetch_snapshot_stations = lambda code: [radio_dragon.normalize_station(x) for x in sample]
+
+        def boom(*a, **k):
+            raise AssertionError("يجب ألا يُسأل الدليل إن نجحت اللقطة")
+
+        radio_dragon.api_get = boom
+        got = radio_dragon.fetch_stations("MA")
+        (ok if got and got[0]["name"] == "من اللقطة" else fail)(
+            "اللقطة أولاً ولا يُسأل الدليل", str([g["name"] for g in got]))
+
+        def no_snap(code):
+            raise IOError("لا لقطة")
+
+        radio_dragon.fetch_snapshot_stations = no_snap
+        radio_dragon.api_get = lambda path, params=None, **k: [
+            {"name": "من الدليل", "url_resolved": "http://x/s2.mp3", "codec": "mp3"}]
+        got = radio_dragon.fetch_stations("MA")
+        (ok if got and got[0]["name"] == "من الدليل" else fail)(
+            "بلا لقطة: الدليل بديلاً", str([g["name"] for g in got]))
+
+        radio_dragon.fetch_snapshot_stations = real_snap
+        real_index = radio_dragon.fetch_snapshot_json
+        radio_dragon.fetch_snapshot_json = lambda name, timeout=None: {
+            "countries": {"MA": {"count": 58, "name": "Morocco"}}}
+        countries = radio_dragon.fetch_snapshot_countries()
+        radio_dragon.fetch_snapshot_json = real_index
+        (ok if countries and countries[0]["code"] == "MA" and countries[0]["count"] == 58 else fail)(
+            "فهرس الدول من اللقطة", str(countries[:1]))
+    finally:
+        radio_dragon.fetch_snapshot_stations = real_snap
+        radio_dragon.api_get = real_api
+
+    # ---- الصوت: ينتظر جهاز التشغيل ولا يرفض ولا يلمس غيره ----
+    import sys as sys_mod
+    import types as types_mod
+    import volume as volume_mod_wait
+
+    class WaitingBackend:
+        available = True
+        reason = ""
+
+        def __init__(self):
+            self.writes = []
+
+        def devices(self):
+            return [("id-cable", "CABLE In 16ch"), ("id-realtek", "Casque (Realtek(R) Audio)")]
+
+        def set_level(self, ident, percent):
+            self.writes.append((ident, percent))
+            return True, percent, ""
+
+    wait_backend = WaitingBackend()
+    fake_mod = types_mod.ModuleType("devicevolume")
+    fake_mod.DeviceVolume = lambda log=None: wait_backend
+    real_devmod = sys_mod.modules.get("devicevolume")
+    sys_mod.modules["devicevolume"] = fake_mod
+    try:
+        waiting = volume_mod_wait.VolumeControl(log=lambda m: None)
+        result = waiting._device_fallback(0.9, True)
+        (ok if result is False and getattr(waiting, "deferred", False) else fail)(
+            "بلا جهاز: ينتظر لا يرفض",
+            "deferred=%s reason=%s" % (getattr(waiting, "deferred", None), waiting.reason))
+        (ok if waiting.reason == volume_mod_wait.VOLUME_WAITING else fail)(
+            "سبب الانتظار معروف للواجهة", waiting.reason)
+        (ok if not wait_backend.writes else fail)(
+            "أثناء الانتظار: لا كتابة على أي جهاز", str(wait_backend.writes))
+        # ثم يصل الجهاز: يُضبط هو بالتحديد
+        waiting.set_opened_device("Casque (Realtek(R) Audio)", "id-realtek")
+        result = waiting._device_fallback(0.9, True)
+        (ok if result is True and wait_backend.writes == [("id-realtek", 90)] else fail)(
+            "بعد وصول الجهاز: يُضبط هو لا غيره", str(wait_backend.writes))
+    finally:
+        if real_devmod is None:
+            sys_mod.modules.pop("devicevolume", None)
+        else:
+            sys_mod.modules["devicevolume"] = real_devmod
+
+    class OpenedVolume:
+        device_fallback = False
+        device_fallback_name = ""
+        session_level = 95
+        level = 95
+        reason = ""
+
+        def describe(self):
+            return "ok"
+
+    window.engine.playing_flag = True
+    window.volume = OpenedVolume()
+    window._volume_wait_started = 0.0
+    window._volume_attempt = 0
+    failed_before = getattr(window, "_volume_problem", "")
+    window._on_volume_result(False, -1, volume_mod_wait.VOLUME_WAITING)
+    (ok if window._volume_wait_started > 0 else fail)(
+        "الواجهة تبدأ عدّاد الانتظار", "%.1f" % window._volume_wait_started)
+    (ok if getattr(window, "_volume_problem", "") == failed_before else fail)(
+        "الانتظار ليس عطلاً مسجلاً", str(window._volume_problem))
+
+    setter = radio_dragon.VolumeSetter(window.bridge, lambda m: None)
+    setter.set_opened_device("Casque (Realtek(R) Audio)", "id-realtek")
+    (ok if setter._opened[0] == "Casque (Realtek(R) Audio)" and setter._opened[1] == "id-realtek" else fail)(
+        "خيط الضبط يستلم جهاز التشغيل", str(setter._opened))
+
     # ---- قائمة المحطات: المرايا والمهلة والكاش ----
     hosts = [m.split("//")[-1] for m in radio_dragon.MIRRORS]
     (ok if not any("at1" in h or "nl1" in h for h in hosts) else fail)(
