@@ -54,6 +54,11 @@ APP_NAME = "راديو التنين"
 APP_ID = "RadioDragon"
 APP_VERSION = "1.0"
 USER_AGENT = "RadioDragon/1.0"
+# لقطة المحطات في المستودع: خط المستخدم يصل إلى GitHub ولا يصل إلى مضيفات
+# الدليل، فتُقرأ اللقطة أولاً ويبقى الدليل بديلاً لاحقاً.
+SNAPSHOT_BASE = "https://raw.githubusercontent.com/hichamraqi/radio-dragon/main/stations"
+SNAPSHOT_TIMEOUT = 8
+
 MIRRORS = [
     # at1 وnl1 كانا في القائمة ولم يعودا موجودين في DNS أصلاً، فكان كل
     # تحميل يدفع ثمنهما بلا فائدة. هذه الأربعة تُجيب اليوم.
@@ -180,6 +185,8 @@ def save_config(cfg):
 # المحاولات المتعددة على مرآة متعثرة كانت تضاعف الانتظار بلا فائدة، والقائمة
 # المحفوظة تُعرض فوراً قبل الطلب، فالتأخير لا يُرى.
 API_TIMEOUT = 6
+# كم ثانية ننتظر جهاز التشغيل قبل أن نقول إن الصوت لم يُضبط.
+VOLUME_WAIT_SECONDS = 20
 API_ATTEMPTS = 1
 
 
@@ -277,6 +284,17 @@ def fetch_countries(force=False):
                     return json.load(fh)
         except Exception:
             pass
+    try:
+        out = fetch_snapshot_countries()
+        if out:
+            try:
+                with open(COUNTRIES_CACHE, "w", encoding="utf-8") as fh:
+                    json.dump(out, fh, ensure_ascii=False)
+            except Exception:
+                pass
+            return out
+    except Exception as exc:
+        log("فهرس لقطة الدول غير متاح (%s)، أسأل الدليل" % exc)
     raw = api_get("/json/countries", {"hidebroken": "true"})
     out = []
     for item in raw:
@@ -298,8 +316,54 @@ def fetch_countries(force=False):
     return out
 
 
+def snapshot_url(country_code):
+    return "%s/%s.json" % (SNAPSHOT_BASE, (country_code or "MA").upper())
+
+
+def fetch_snapshot_json(name, timeout=SNAPSHOT_TIMEOUT):
+    req = urllib.request.Request("%s/%s" % (SNAPSHOT_BASE, name),
+                                 headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def fetch_snapshot_stations(country_code):
+    """محطات الدولة من لقطة المستودع، بنفس شكل محطات الدليل."""
+    data = fetch_snapshot_json("%s.json" % (country_code or "MA").upper())
+    if not isinstance(data, list):
+        raise IOError("لقطة غير صالحة")
+    return [normalize_station(item) for item in data if isinstance(item, dict)]
+
+
+def fetch_snapshot_countries():
+    data = fetch_snapshot_json("index.json")
+    countries = data.get("countries") if isinstance(data, dict) else None
+    if not countries:
+        raise IOError("فهرس اللقطة فارغ")
+    out = []
+    for code, info in countries.items():
+        out.append({
+            "code": code,
+            "name": (info or {}).get("name") or code,
+            "arabic": countries_ar.AR.get(code, (info or {}).get("name") or code),
+            "count": int((info or {}).get("count") or 0),
+        })
+    out.sort(key=lambda c: c["arabic"])
+    return out
+
+
 def fetch_stations(country_code):
-    raw = api_get("/json/stations/search", {
+    source = "الدليل"
+    try:
+        snapshot = fetch_snapshot_stations(country_code)
+    except Exception as exc:
+        log("لقطة المحطات غير متاحة (%s)، أسأل الدليل مباشرة" % exc)
+        snapshot = []
+    if snapshot:
+        source = "لقطة المستودع"
+        raw = snapshot
+    else:
+        raw = api_get("/json/stations/search", {
         "countrycode": country_code,
         "hidebroken": "true",
         "order": "clickcount",
@@ -316,6 +380,8 @@ def fetch_stations(country_code):
         if not supported_codec(item):
             continue
         good.append(normalize_station(item))
+    if good:
+        log("محطات %s: %d من %s" % (country_code, len(good), source))
     return good
 
 
@@ -428,11 +494,21 @@ class VolumeSetter(threading.Thread):
         self._pending = None
         self._wake = threading.Event()
         self._halt = False
+        self._opened = ("", "")
 
     def post(self, level):
         with self._lock:
             self._pending = int(level)
         self._wake.set()
+
+    def set_opened_device(self, name, device_id=""):
+        """الجهاز الذي فتحه المحرّك فعلاً، يُقرأ على خيط الضبط قبل كل ضبط.
+
+        التحكم بالصوت يعيش على خيط الضبط لا على خيط الواجهة، فإبلاغ الواجهة
+        وحدها لم يكن يصل إليه، فبقي يرفض كل ضبط.
+        """
+        with self._lock:
+            self._opened = ((name or "").strip(), str(device_id or "").strip())
 
     def stop(self):
         self._halt = True
@@ -480,6 +556,10 @@ class VolumeSetter(threading.Thread):
             if level is None:
                 continue
             self.control.verify_again = False
+            with self._lock:
+                opened_name, opened_id = self._opened
+            if opened_name or opened_id:
+                self.control.set_opened_device(opened_name, opened_id)
             ok = self.control.set(level)
             self._emit(
                 "volume_result",
@@ -981,6 +1061,7 @@ class RadioWindow(QMainWindow):
         # يُطلق إشارة أو يقرأها. عطل «_volume_attempt غير موجود» جاء من قراءة
         # خاصية تُكتب في مسار آخر فقط.
         self._volume_attempt = 0
+        self._volume_wait_started = 0.0
         self._last_logged_status = ""
         self._toggle_state = ""
         self._notified_title = ""
@@ -1756,6 +1837,7 @@ class RadioWindow(QMainWindow):
         """نتيجة الضبط من الخيط المستقل: هنا فقط نحدّث الواجهة."""
         self.volume.session_level = None if read_back < 0 else read_back
         if ok:
+            self._volume_wait_started = 0.0
             if getattr(self.volume, "device_fallback", False) and not self._device_fallback_spoken:
                 self._device_fallback_spoken = True
                 name = getattr(self.volume, "device_fallback_name", "") or "الجهاز"
@@ -1773,6 +1855,21 @@ class RadioWindow(QMainWindow):
             # لا بث، فلا جلسة صوت لهذا البرنامج: هذا ليس عطلاً، بل ترتيب العمل.
             # كان يُسجَّل «تعذر ضبط الصوت» ويُنطق كعطل، وهو ليس عطلاً.
             self._volume_idle_hint()
+            return
+        if reason == volume_mod.VOLUME_WAITING:
+            # لا جهاز معلن بعد: ننتظر ولا نستسلم، بحد أقصى عشرون ثانية.
+            if not self._volume_wait_started:
+                self._volume_wait_started = time.time()
+            waited = time.time() - self._volume_wait_started
+            if waited < VOLUME_WAIT_SECONDS:
+                self._volume_attempt = self._volume_attempt + 1
+                attempt = self._volume_attempt
+                QTimer.singleShot(300, lambda: self._apply_volume_soon(attempt))
+                return
+            self._volume_wait_started = 0.0
+            self._engine_log("تعذر ضبط الصوت: لم يصل جهاز التشغيل خلال %d ثانية"
+                             % VOLUME_WAIT_SECONDS)
+            self._volume_failed("ضبط الصوت: لم يصل جهاز التشغيل")
             return
         if self._volume_attempt < 3:
             # الجلسة قد تتأخر لحظة بعد بدء البث: نعيد المحاولة على الخيط المستقل.
@@ -1999,6 +2096,10 @@ class RadioWindow(QMainWindow):
         except Exception:
             opened_name, opened_id = "", ""
         self.volume.set_opened_device(opened_name, opened_id)
+        try:
+            self.volume_setter.set_opened_device(opened_name, opened_id)
+        except Exception as exc:
+            self._engine_log("تعذر إبلاغ خيط الصوت بجهاز التشغيل: %s" % exc)
         self._engine_log(
             "الصوت: جهاز التشغيل المعلن للتحكم = «%s» (المعرّف %s)"
             % (opened_name or "؟", opened_id or "افتراضي")
