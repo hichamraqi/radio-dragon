@@ -146,6 +146,9 @@ class VolumeControl:
         self.scan_notes = []
         self._logged_notes = set()
         self.exclusive = ""
+        # لا جلسة للبرنامج على الجهاز المختار: نضبط مستوى الجهاز نفسه بدلاً منها.
+        self.device_fallback = False
+        self.device_fallback_name = ""
         self._pid = os.getpid()
         self._ctl = None
         self._session_id = ""
@@ -636,6 +639,9 @@ class VolumeControl:
                 # لا جلسة على الجهاز الافتراضي: هنا يستحق المشي على كل الأجهزة.
                 candidates = self._candidates(self._enumerate(full=True))
             if not candidates:
+                # لا جلسة لنا على أي جهاز: مستوى الجهاز بدل الصمت.
+                if self._device_fallback(target, unmute):
+                    return True
                 reason = "لم أجد جلسة صوت للبرنامج (%d جلسة على %d جهاز)" % (
                     self.sessions_seen,
                     self.devices_seen,
@@ -707,6 +713,69 @@ class VolumeControl:
             % (self.level, tried, self.reason)
         )
         return False
+
+    def _device_fallback(self, target, unmute):
+        """لا جلسة للبرنامج: يضبط مستوى الجهاز المختار نفسه ويقول ذلك.
+
+        ويندوز لا يعطي جلسة صوت لكل عملية على كل جهاز، وعلى جهاز فيه
+        Voicemeeter وVB-Cable قد توجد عشرات الجلسات ولا واحدة منها لنا.
+        الصمت عندها أسوأ من ضبط مستوى الجهاز: الصوت يصل، ويُعلن أن هذا
+        مستوى الجهاز لا جلسة البرنامج.
+        """
+        try:
+            import devicevolume
+        except Exception as exc:
+            self.log("السقوط إلى مستوى الجهاز غير متاح: %s" % exc)
+            return False
+        try:
+            backend = devicevolume.DeviceVolume(log=self.log)
+        except Exception as exc:
+            self.log("تعذر إنشاء تحكم مستوى الجهاز: %s" % exc)
+            return False
+        if not getattr(backend, "available", False):
+            self.log("مستوى الجهاز غير متاح: %s" % (getattr(backend, "reason", "") or "بلا سبب"))
+            return False
+        try:
+            devices = backend.devices() or []
+        except Exception as exc:
+            self.log("تعذر قراءة أجهزة الإخراج للسقوط: %s" % exc)
+            return False
+        if not devices:
+            self.log("لا جهاز إخراج لضبط مستواه")
+            return False
+        hint = (self.device_hint or "").strip().lower()
+        chosen = None
+        for device_id, name in devices:
+            if hint and name and hint in name.lower():
+                chosen = (device_id, name)
+                break
+        if chosen is None:
+            chosen = devices[0]
+        percent = max(0, min(100, int(round(target * 100))))
+        ok, actual, reason = backend.set_level(chosen[0], percent)
+        if not ok:
+            self.log("مستوى الجهاز «%s» لم يقبل الضبط إلى %d%%: %s"
+                     % (chosen[1], percent, reason or "بلا سبب"))
+            return False
+        self.available = True
+        self.device_fallback = True
+        self.device_fallback_name = chosen[1]
+        self.reason = ""
+        self.session_level = int(actual if actual is not None else percent)
+        self.session_device = chosen[1]
+        self.session_pid = None
+        self._session_device = chosen[1]
+        if unmute:
+            self.muted = False
+        self.last_result = "مستوى الجهاز «%s»: طُلب %d%% فقرأ ويندوز %d%%" % (
+            chosen[1], percent, self.session_level)
+        self.last_attempt = {
+            "ok": True, "level": percent, "read_back": self.session_level,
+            "attempt": 1, "reason": "", "device": chosen[1], "session": "device",
+        }
+        self.log("الصوت: لا جلسة للبرنامج، ضبطت مستوى الجهاز «%s» إلى %d%% (قراءة %d%%)"
+                 % (chosen[1], percent, self.session_level))
+        return True
 
     def ensure(self, seconds=2.0):
         """يضبط الصوت الآن، وينتظر ظهور الجلسة إن لم تكن ظهرت بعد."""
