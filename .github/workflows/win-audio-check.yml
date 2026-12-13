@@ -64,7 +64,7 @@ jobs:
           $code = $p.ExitCode
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### نتيجة فحص ويندوز"
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "exit code: $code"
-          foreach ($f in @('win-check-report.txt', 'win-check.log', 'win-check.err')) {
+          foreach ($f in @('win-check-verdict.txt', 'win-check-report.txt', 'win-check.log', 'win-check.err')) {
             if (Test-Path $f) {
               Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "#### $f"
               Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```'
@@ -79,9 +79,9 @@ jobs:
           # في ويندوز ينهي العملية بـ 0xC0000409 بعد أن يكون كل فحص قد مرّ.
           # الفشل الحقيقي هو ما يكتبه win_check نفسه في سطر «فشل: N».
           $fails = -1
-          if (Test-Path 'win-check-report.txt') {
-            $report = Get-Content 'win-check-report.txt' -Raw
-            if ($report -match 'فشل:\s*(\d+)') { $fails = [int]$Matches[1] }
+          if (Test-Path 'win-check-verdict.txt') {
+            $verdict = Get-Content 'win-check-verdict.txt' -Raw
+            if ($verdict -match 'failures=(\d+)') { $fails = [int]$Matches[1] }
           }
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "فحوص فاشلة: $fails"
           if ($fails -eq 0) { exit 0 }
