@@ -853,6 +853,39 @@ def ui_tests():
         "لا بث: يُنطق مرة واحدة", str(idle_spoken[-1:])[:80])
     window.engine.playing_flag = True
 
+    # ---- السقوط إلى مستوى الجهاز عندما لا جلسة للبرنامج ----
+    class FallbackVolume(FakeVolume):
+        def __init__(self):
+            FakeVolume.__init__(self)
+            self.device_fallback = True
+            self.device_fallback_name = "سماعات"
+            self.session_level = 40
+
+    window.volume = FallbackVolume()
+    window._device_fallback_spoken = False
+    fallback_spoken = []
+    window.bridge.announce.connect(fallback_spoken.append)
+    window._on_volume_result(True, 40, "")
+    window._on_volume_result(True, 40, "")
+    said = [line for line in fallback_spoken if "مستوى الجهاز" in line]
+    (ok if len(said) == 1 else fail)("السقوط إلى مستوى الجهاز يُنطق مرة واحدة", str(len(said)))
+    (ok if said and "سماعات" in said[0] else fail)(
+        "النطق يسمّي الجهاز", said[0][:70] if said else "لا شيء")
+
+    import volume as volume_mod_local
+    control = volume_mod_local.VolumeControl(log=lambda m: None)
+    try:
+        result = control._device_fallback(0.5, True)
+        (ok if result in (True, False) else fail)(
+            "السقوط إلى مستوى الجهاز لا يرفع استثناءً", str(result))
+    except Exception as exc:
+        fail("السقوط إلى مستوى الجهاز لا يرفع استثناءً", repr(exc))
+
+    floor = min(value for value, _label in radio_dragon.RadioWindow.QUALITY_OPTIONS if value)
+    (ok if floor == 8 else fail)("أقل جودة معروضة 8 كيلوبت", str(floor))
+    (ok if max(value for value, _l in radio_dragon.RadioWindow.QUALITY_OPTIONS) == 128 else fail)(
+        "أعلى جودة معروضة 128 كيلوبت", "ok")
+
     report = window.volume.describe()
     (ok if report else fail)("تشخيص الصوت يعمل", report[:40])
 
