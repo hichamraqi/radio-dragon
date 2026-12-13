@@ -39,10 +39,22 @@ jobs:
         run: |
           git config user.name "radio-dragon-bot"
           git config user.email "radio-dragon-bot@users.noreply.github.com"
-          git add stations
-          if git diff --cached --quiet; then
-            echo "لا تغيير في اللقطة"
-            exit 0
-          fi
-          git commit -m "لقطة المحطات: $(date -u +%Y-%m-%dT%H:%MZ)"
-          git push
+          # قد يصل دفع آخر أثناء بناء اللقطة، فيُرفض الدفع لأن الفرع تحرّك.
+          # نعيد المحاولة على أساس محدّث بدل أن يفشل التشغيل بلا لقطة.
+          for attempt in 1 2 3; do
+            git add stations
+            if git diff --cached --quiet; then
+              echo "لا تغيير في اللقطة"
+              exit 0
+            fi
+            git commit -m "لقطة المحطات: $(date -u +%Y-%m-%dT%H:%MZ)" || true
+            if git push; then
+              echo "دُفعت اللقطة"
+              exit 0
+            fi
+            echo "تعذر الدفع (محاولة $attempt)؛ أحدّث الفرع وأعيد"
+            git pull --rebase --autostash origin main || true
+            sleep 5
+          done
+          echo "تعذر دفع اللقطة بعد ثلاث محاولات"
+          exit 1
