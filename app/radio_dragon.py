@@ -147,6 +147,7 @@ def load_config():
         "device": "",
         "prebuffer": 5,
         "quality": 0,
+        "prebuffer_ceiling": 20,
         "favorites": [],
         "last_station": None,
         "view": "country",
@@ -1075,6 +1076,7 @@ class RadioWindow(QMainWindow):
         )
         # القرار الجديد ثلاثون ثانية. إعداد قديم محفوظ من واجهة سابقة (3..30)
         # لا يُستعمل إلا إذا اختاره هو بنفسه بعد هذا الإصدار.
+        self.engine.ceiling = int(self.cfg.get("prebuffer_ceiling") or 20)
         if self.cfg.get("prebuffer_chosen"):
             self.engine.prebuffer = int(self.cfg.get("prebuffer") or 30)
         else:
@@ -1390,6 +1392,7 @@ class RadioWindow(QMainWindow):
         self.act_device = self._action("اختيار جهاز الإخراج…", self.choose_device, "Ctrl+O")
         self.act_buffer = self._action("مدة المخزن المؤقت قبل التشغيل…", self.choose_prebuffer, "Ctrl+T")
         self.act_quality = self._action("جودة الصوت (سرعة البث)…", self.choose_quality, "Ctrl+Shift+Q")
+        self.act_ceiling = self._action("أقصى انتظار قبل التشغيل…", self.choose_ceiling, "Ctrl+Shift+T")
         self.act_info = self._action("معلومات المحطة…", self.show_info, "Ctrl+I")
         self.act_folder = self._action(
             "فتح مجلد التسجيلات في Explorer", self.open_recordings, "Ctrl+J")
@@ -1411,7 +1414,7 @@ class RadioWindow(QMainWindow):
             [self.act_play, self.act_stop, self.act_record, self.act_now,
              self.act_history, self.act_announce],
             [self.act_country, self.act_reload, self.act_filter, self.act_fav_show, self.act_fav_toggle],
-            [self.act_device, self.act_buffer, self.act_quality,
+            [self.act_device, self.act_buffer, self.act_ceiling, self.act_quality,
              self.act_vol_up, self.act_vol_down,
              self.act_vol_diag, self.act_vol_last_error, self.act_device_volume,
              self.act_open_log, self.act_info, self.act_folder],
@@ -2063,6 +2066,36 @@ class RadioWindow(QMainWindow):
         else:
             self.bridge.announce.emit("جودة الصوت %s" % name)
 
+    def choose_ceiling(self):
+        """أقصى انتظار قبل أن يبدأ الصوت بما وصل: بين 5 و120 ثانية.
+
+        بلا سقف، الخط الضعيف يعني انتظاراً لا ينتهي وصمتاً كاملاً. بالسقف،
+        يبدأ الصوت بما في المخزن ويُعلن ذلك، ثم يكبر المخزن وحده إن أمكن.
+        """
+        value, ok = QInputDialog.getInt(
+            self, "أقصى انتظار قبل التشغيل",
+            "كم ثانية ينتظر البرنامج قبل أن يبدأ الصوت بما وصل؟ (من 5 إلى 120)\n\n"
+            "إن لم يكتمل المخزن في هذه المدة، يبدأ الصوت بما فيه ويقول ذلك، "
+            "فلا يبقى صامتاً أبداً.\n"
+            "السقف قصير = يبدأ أسرع ولو كان المخزن ناقصاً. "
+            "والسقف طويل = ينتظر أكثر أملاً في مخزن كامل.\n"
+            "القيمة محفوظة، وتُطبَّق على المحطة القادمة:",
+            int(self.engine.ceiling), 5, 120, 5,
+        )
+        if not ok:
+            return
+        value = int(value)
+        self.engine.ceiling = value
+        self.cfg["prebuffer_ceiling"] = value
+        save_config(self.cfg)
+        self._engine_log("أقصى انتظار قبل التشغيل: %d ثانية" % value)
+        self._set_status("أقصى انتظار قبل التشغيل: %d ثانية" % value)
+        if self.engine.playing():
+            self.bridge.announce.emit(
+                "أقصى انتظار قبل التشغيل %d ثانية. تُطبَّق على المحطة القادمة." % value)
+        else:
+            self.bridge.announce.emit("أقصى انتظار قبل التشغيل %d ثانية" % value)
+
     def choose_prebuffer(self):
         """مدة التخزين قبل أول صوت: من 5 إلى 60 ثانية، وتُحفظ فوراً.
 
@@ -2160,6 +2193,7 @@ class RadioWindow(QMainWindow):
             "التسجيل: %s" % ("جاري" if self.engine.recording() else "متوقف"),
             "جهاز الإخراج: %s" % (self.engine.device_name or "الافتراضي"),
             "المخزن المؤقت: %d ثانية" % self.engine.prebuffer,
+            "أقصى انتظار قبل التشغيل: %d ثانية" % int(getattr(self.engine, "ceiling", 20)),
             "جودة الصوت المختارة: %s" % (
                 "تلقائي" if not int(self.cfg.get("quality") or 0)
                 else "%d كيلوبت" % int(self.cfg.get("quality") or 0)),
@@ -2250,6 +2284,8 @@ class RadioWindow(QMainWindow):
             "9. الصوت: بعد الزر منزلق «صوت البرنامج». انتقل إليه بزر Tab ثم ارفعه أو اخفضه بالأسهم، وHome وEnd للأقصى والأدنى. ومن أي مكان: Ctrl+Up وCtrl+Down.\n"
             "10. مدة التخزين قبل التشغيل: Ctrl+T، من 5 إلى 60 ثانية، محفوظة. "
             "الزيادة تعني انتظاراً أطول وتقطيعاً أقل.\n"
+            "10ج. أقصى انتظار قبل التشغيل: Ctrl+Shift+T، من 5 إلى 120 ثانية. "
+            "إن لم يكتمل المخزن في هذه المدة يبدأ الصوت بما فيه ويُعلن ذلك.\n"
             "10ب. جودة الصوت: Ctrl+Shift+Q، تختار 128 أو 64 أو 32 أو 16 كيلوبت أو تلقائي. "
             "محفوظة، وتُطبَّق على المحطة القادمة. السرعة الأقل تستهلك شبكة أقل وتتقطع أقل، "
             "وصوت الكلام يبقى مفهوماً.\n"
