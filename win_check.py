@@ -2447,6 +2447,12 @@ def _run_all():
     except Exception:
         print("تعذرت لقطة الأجهزة: %s" % traceback.format_exc(limit=2), flush=True)
 
+    # سطر حكم بالإنجليزية: قارئ سير العمل لا يعتمد على ترميز العربية.
+    try:
+        with open(os.path.join(HERE, "win-check-verdict.txt"), "w", encoding="ascii") as fh:
+            fh.write("failures=%d\nskips=%d\n" % (len(FAILURES), len(SKIPS)))
+    except Exception:
+        pass
     head("النتيجة")
     print("فشل: %d" % len(FAILURES), flush=True)
     if FAILURES:
