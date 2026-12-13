@@ -1,0 +1,48 @@
+name: stations-snapshot
+
+# لقطة من دليل المحطات تُحفظ في المستودع، لأن خط المستخدم لا يصل إلى
+# مضيفات radio-browser، بينما GitHub يصل. البرنامج يقرأ اللقطة أولاً.
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build the snapshot
+        run: python tools/fetch_snapshot.py stations
+
+      - name: Report size
+        run: |
+          du -sh stations
+          python - <<'PY'
+          import json
+          data = json.load(open("stations/index.json", encoding="utf-8"))
+          print("countries:", len(data["countries"]), "generated:", data["generated_at"])
+          print("MA:", data["countries"].get("MA"))
+          PY
+
+      - name: Commit if changed
+        run: |
+          git config user.name "radio-dragon-bot"
+          git config user.email "radio-dragon-bot@users.noreply.github.com"
+          git add stations
+          if git diff --cached --quiet; then
+            echo "لا تغيير في اللقطة"
+            exit 0
+          fi
+          git commit -m "لقطة المحطات: $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push
