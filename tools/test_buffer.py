@@ -278,6 +278,43 @@ def slow_fill_tests():
 
 
 
+def ceiling_tests():
+    """السقف: يبدأ بما وصل بدل الصمت الأبدي."""
+    old_min = re_mod.PREBUFFER_CEILING_MIN
+    re_mod.PREBUFFER_CEILING_MIN = 1.0
+    try:
+        engine = make_engine()
+        engine.prebuffer = 30
+        engine.ceiling = 1
+        engine._bytes_per_second = lambda: 1000
+        engine._ring = GrowingRing(200)   # 0.2 ثانية لكل ثانية: بطيء جداً
+        notes = []
+        engine.on_status = lambda t: notes.append(t)
+        t0 = time.time()
+        started = engine._wait_prebuffer()
+        elapsed = time.time() - t0
+        check("يبدأ عند السقف رغم أن المخزن لم يكتمل",
+              started and 0.9 <= elapsed <= 2.5, "%.2f ث" % elapsed)
+        said = [n for n in notes if n.startswith("بدأت")]
+        check("يقول إنه بدأ بمخزن ناقص", bool(said), said[0][:60] if said else str(notes[-2:]))
+
+        engine = make_engine()
+        engine.prebuffer = 5
+        engine.ceiling = 30
+        engine._bytes_per_second = lambda: 1000
+        engine._ring = GrowingRing(1000)
+        notes = []
+        engine.on_status = lambda t: notes.append(t)
+        t0 = time.time()
+        started = engine._wait_prebuffer()
+        elapsed = time.time() - t0
+        said = [n for n in notes if n.startswith("بدأت")]
+        check("المخزن الكامل لا ينتظر السقف", started and elapsed < 6.5 and not said,
+              "%.2f ث، رسائل البدء %d" % (elapsed, len(said)))
+    finally:
+        re_mod.PREBUFFER_CEILING_MIN = old_min
+
+
 def main():
     policy_tests()
     prebuffer_tests()
@@ -287,6 +324,7 @@ def main():
     stats_tests()
     debounce_tests()
     slow_fill_tests()
+    ceiling_tests()
     failed = [name for name, ok_, _ in RESULTS if not ok_]
     print("")
     print("النتيجة: %d نجح، %d فشل" % (len(RESULTS) - len(failed), len(failed)))
