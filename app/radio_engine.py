@@ -37,6 +37,11 @@ PREBUFFER_SECONDS = 30.0
 PREBUFFER_MIN = 5.0
 PREBUFFER_MAX = 60.0
 # إن لم يصل شيء إطلاقاً بعد هذا، فالمحطة لا ترسل: خطأ صريح بدل انتظار أبدي.
+# أقصى انتظار قبل أن يبدأ الصوت بما وصل: الصمت أسوأ من التقطيع.
+# كان الانتظار بلا سقف، فخط ضعيف يعني ألا يُسمع شيء أبداً.
+PREBUFFER_CEILING_SECONDS = 20.0
+PREBUFFER_CEILING_MIN = 5.0
+PREBUFFER_CEILING_MAX = 120.0
 PREBUFFER_GIVE_UP = 180.0
 # بعد هذا العدد من الإخفاقات المتتالية على الرابط نفسه، نجرّب رابطاً آخر للمحطة.
 MIRROR_AFTER = 3
@@ -660,6 +665,8 @@ class RadioEngine:
         self.opened_device = ("", "")
         self.resolve_note = ""
         self.prebuffer = int(PREBUFFER_SECONDS)
+        # سقف الانتظار: بعده يبدأ الصوت بما في المخزن ويُعلن ذلك.
+        self.ceiling = int(PREBUFFER_CEILING_SECONDS)
         self.max_buffer = RING_SECONDS
         # هدف المخزن يتعلّم من الشبكة، ويبقى معه بين المحطات.
         self.policy = BufferPolicy(self.prebuffer)
@@ -839,6 +846,11 @@ class RadioEngine:
         except (TypeError, ValueError):
             target = PREBUFFER_SECONDS
         target = max(PREBUFFER_MIN, min(PREBUFFER_MAX, target))
+        try:
+            ceiling = float(self.ceiling)
+        except (TypeError, ValueError):
+            ceiling = PREBUFFER_CEILING_SECONDS
+        ceiling = max(PREBUFFER_CEILING_MIN, min(PREBUFFER_CEILING_MAX, ceiling))
         started = time.time()
         last_status = 0.0
         watch = FillRateWatch(now=started)
@@ -854,6 +866,18 @@ class RadioEngine:
                          % (have, target))
                 return True
             waited = time.time() - started
+            if waited >= ceiling:
+                # السقف: نبدأ بما وصل. الصمت الكامل أسوأ من التقطيع، والمخزن
+                # يكبر وحده بعد البدء إن كانت الشبكة تتحمل.
+                self.log("انقضى أقصى انتظار %.0f ثانية: أبدأ بالمخزن %.1f من %.0f"
+                         % (ceiling, have, target))
+                if have >= 1.0:
+                    self.on_status("بدأت والمخزن %.0f من %.0f ثانية، سيكبر وحده"
+                                   % (have, target))
+                else:
+                    self.on_status("بدأت والمخزن شبه فارغ (%.1f من %.0f ثانية)، سيكبر وحده"
+                                   % (have, target))
+                return True
             if waited > PREBUFFER_GIVE_UP:
                 raise IOError(
                     "لم يصل صوت كافٍ من المحطة خلال %.0f ثانية (وصل %.1f من %.0f)، جرّب محطة أخرى"
