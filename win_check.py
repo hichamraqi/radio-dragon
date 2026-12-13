@@ -2189,6 +2189,9 @@ def early_callback_tests():
     ]
     broken = []
     for name, args in calls:
+        # أثر لكل إشارة: لو انهارت العملية على ويندوز في المنتصف، فآخر سطر
+        # في التقرير يسمّي الإشارة التي انهارت عندها، بدل تخمين الموضع.
+        print("إشارة: %s%s" % (name, args[:1]), flush=True)
         try:
             getattr(window.bridge, name).emit(*args)
             app.processEvents()
