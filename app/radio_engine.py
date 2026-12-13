@@ -45,6 +45,9 @@ PREBUFFER_CEILING_MAX = 120.0
 PREBUFFER_GIVE_UP = 180.0
 # بعد هذا العدد من الإخفاقات المتتالية على الرابط نفسه، نجرّب رابطاً آخر للمحطة.
 MIRROR_AFTER = 3
+# حدود الجودة: 8 أقل ما يدعمه MP3، ولا صيغة صوت تعمل تحته في البث الإذاعي.
+QUALITY_MIN = 8
+QUALITY_MAX = 128
 
 
 class StreamClosed(Exception):
@@ -374,7 +377,7 @@ def station_bitrate(station):
 def station_group_key(station):
     """مفتاح يجمع نسخ المحطة نفسها: الاسم بلا سرعة، والدولة."""
     name = ((station or {}).get("name") or "").strip().lower()
-    name = re.sub(r"\b\d{2,3}\s*(k|kbps|kb/s|kbit)\b", " ", name)
+    name = re.sub(r"\b\d{1,3}\s*(k|kbps|kb/s|kbit)\b", " ", name)
     name = re.sub(r"[\s\-_.]+", " ", name).strip()
     return (name, ((station or {}).get("countrycode") or "").upper())
 
@@ -398,6 +401,7 @@ def pick_quality(station, stations, quality):
         want = 0
     if want <= 0:
         return station, ""
+    want = max(QUALITY_MIN, min(QUALITY_MAX, want))
     key = station_group_key(station)
     same = [s for s in (stations or [])
             if station_group_key(s) == key and s.get("url_resolved")]
