@@ -960,6 +960,8 @@ class RadioWindow(QMainWindow):
         self._toggle_state = ""
         self._notified_title = ""
         self._volume_warned = False
+        # يُنطق مرة واحدة أن الضبط صار على مستوى الجهاز لا على جلسة البرنامج.
+        self._device_fallback_spoken = False
         self._volume_problem = ""
         self._last_volume_error = ""
         self._last_title_announce = 0.0
@@ -1352,6 +1354,7 @@ class RadioWindow(QMainWindow):
         self.volume.device_hint = name
         self.cfg["device"] = name
         save_config(self.cfg)
+        self._device_fallback_spoken = False
         self._engine_log("جهاز الإخراج اختير من نافذة مستوى الأجهزة: %s" % name)
         self._set_status("جهاز الإخراج: %s" % name)
         self.bridge.announce.emit("جهاز الإخراج: %s" % name)
@@ -1626,6 +1629,14 @@ class RadioWindow(QMainWindow):
         """نتيجة الضبط من الخيط المستقل: هنا فقط نحدّث الواجهة."""
         self.volume.session_level = None if read_back < 0 else read_back
         if ok:
+            if getattr(self.volume, "device_fallback", False) and not self._device_fallback_spoken:
+                self._device_fallback_spoken = True
+                name = getattr(self.volume, "device_fallback_name", "") or "الجهاز"
+                self._engine_log(
+                    "ضبط الصوت: مستوى الجهاز «%s» بدل جلسة البرنامج (لا جلسة لنا)" % name)
+                self.bridge.announce.emit(
+                    "ويندوز لم يعطِ البرنامج جلسة صوت على هذا الجهاز، "
+                    "فضبطت مستوى الجهاز «%s». هذا يغيّر صوت كل البرامج عليه." % name)
             if self._volume_problem:
                 self._volume_recovered()
                 self._refresh_status()
@@ -2020,10 +2031,14 @@ class RadioWindow(QMainWindow):
 
     QUALITY_OPTIONS = [
         (0, "تلقائي: أفضل نسخة يجدها الدليل"),
-        (128, "128 كيلوبت: أعلى جودة وأكثر بيانات"),
+        (128, "128 كيلوبت: أعلى جودة، وأكثر بيانات"),
+        (96, "96 كيلوبت: جودة عالية جداً"),
         (64, "64 كيلوبت: جودة عالية واستهلاك أقل"),
-        (32, "32 كيلوبت: صوت واضح للكلام واستهلاك قليل"),
-        (16, "16 كيلوبت: أقل استهلاك، وجرس الصوت أضعف"),
+        (48, "48 كيلوبت: جودة جيدة للكلام والموسيقى الخفيفة"),
+        (32, "32 كيلوبت: صوت واضح للكلام، واستهلاك قليل"),
+        (24, "24 كيلوبت: كلام مفهوم، وجرس الصوت أضعف"),
+        (16, "16 كيلوبت: كلام مفهوم بالكاد، وضعف واضح في الجرس"),
+        (8, "8 كيلوبت: أقل ما يدعمه MP3 — كلام متعب وغير صالح للموسيقى"),
     ]
 
     def choose_quality(self):
@@ -2043,8 +2058,11 @@ class RadioWindow(QMainWindow):
             self, "جودة الصوت (سرعة البث)",
             "اختر سرعة البث التي تريدها:\n\n"
             "السرعة الأعلى: صوت أنقى وبيانات أكثر.\n"
-            "السرعة الأقل: استهلاك أقل للشبكة، وتقطيع أقل على الرابط الضعيف، "
-            "والصوت يبقى مفهوماً للكلام.\n"
+            "السرعة الأقل: استهلاك أقل للشبكة، وتقطيع أقل على الرابط الضعيف.\n"
+            "للكلام: من 32 إلى 64 كيلوبت مفهوم وواضح. "
+            "من 24 إلى 16 كيلوبت يُفهم لكن جرس الصوت يضعف. "
+            "8 كيلوبت أقل ما يدعمه MP3: كلام متعب وغير صالح للموسيقى.\n"
+            "لا يوجد تحت 8: لا صيغة صوت تعمل هناك (MP3 يتوقف عند 8، وOpus عند 6).\n"
             "إذا لم تكن للمحطة نسخة بهذه السرعة، تُشغَّل بأقرب سرعة أقل منها ويُعلن ذلك.\n"
             "الاختيار محفوظ ويُطبَّق على المحطة القادمة:",
             items, index, False)
@@ -2224,7 +2242,7 @@ class RadioWindow(QMainWindow):
             except Exception:
                 titles = []
             if titles:
-                self.bridge.played.emit((key, titles))
+                emit_bridge_safely(self.bridge, "played", (key, titles))
 
         threading.Thread(target=work, daemon=True).start()
 
